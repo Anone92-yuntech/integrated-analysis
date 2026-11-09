@@ -5,6 +5,7 @@ reference survives target reselection. All deadlines use source-video time.
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from math import isfinite
 from typing import Any
@@ -19,18 +20,31 @@ class SeatConfig:
     min_samples: int = 10
     max_displacement_ratio: float = 0.25
     manual_window_seconds: float = 10.0
-    # Legacy compatibility; departure and return are immediate IoU rules.
+    # Legacy geometric settings remain accepted for existing callers.
     departure_ratio: float = 1.0
     hold_seconds: float = 1.0
     return_seconds: float = 0.7
     max_gap_seconds: float = 0.25
     confidence: float = 0.7
     iou_threshold: float = 0.5
+    departure_seconds: float = 2.0
+    # Deprecated constructor alias. Toy/pose inputs no longer gate departure.
+    departure_no_toy_seconds: float | None = None
+    reselect_iou_min: float = 0.5
+    reselect_iou_max: float = 0.7
+    reselect_seconds: float = 5.0
+    reselect_average_seconds: float = 10.0
 
     def __post_init__(self) -> None:
+        if self.departure_no_toy_seconds is not None:
+            value = self.departure_no_toy_seconds
+            if isinstance(value, bool) or not isfinite(value) or value <= 0:
+                raise ValueError("departure_no_toy_seconds must be finite and positive")
+            object.__setattr__(self, "departure_seconds", value)
         for name in ("baseline_seconds", "max_displacement_ratio",
                      "manual_window_seconds", "departure_ratio", "hold_seconds",
-                     "return_seconds", "max_gap_seconds"):
+                     "return_seconds", "max_gap_seconds", "departure_seconds",
+                     "reselect_seconds", "reselect_average_seconds"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive")
@@ -41,6 +55,12 @@ class SeatConfig:
             raise ValueError("confidence must lie between zero and one")
         if not isfinite(self.iou_threshold) or not 0 < self.iou_threshold <= 1:
             raise ValueError("iou_threshold must be finite and in (0,1]")
+        for name in ("reselect_iou_min", "reselect_iou_max"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isfinite(value):
+                raise ValueError(f"{name} must be finite")
+        if not 0 < self.reselect_iou_min < self.reselect_iou_max <= 1:
+            raise ValueError("reselect IoU range must satisfy 0 < min < max <= 1")
 
 
 @dataclass(frozen=True)
@@ -56,6 +76,22 @@ class SeatResult:
     calibration_samples: int = 0
     manual_remaining_seconds: float = 0.0
     reference_source: str | None = None
+    no_toy_seconds: float = 0.0
+    toy_trigger: bool | None = None
+    mediapipe_detected: bool | None = None
+    departure_condition_seconds: float = 0.0
+    departure_condition_active: bool = False
+    reference_version: int = 0
+    reselect_band_seconds: float = 0.0
+    reselect_sample_count: int = 0
+    reselection_count: int = 0
+    reselection_event: dict | None = None
+    reselect_history_seconds: float = 0.0
+    return_required: bool = False
+    last_reselection_time_seconds: float | None = None
+    last_reselection_roi: tuple[float, float, float, float] | None = None
+    last_reselection_sample_count: int = 0
+    departure_event: dict | None = None
 
 
 class SeatDetector:
@@ -80,7 +116,19 @@ class SeatDetector:
         self._baseline_anchor: np.ndarray | None = None
         self._reference_source: str | None = None
         self._departure_started_ms: int | None = None
+        self._departure_confirmation_started_ms: int | None = None
+        self._departure_event: dict | None = None
+        self._no_toy_started_ms: int | None = None
+        self._toy_trigger: bool | None = None
+        self._mediapipe_detected: bool | None = None
         self._away = False
+        self._reference_version = 0
+        self._reselection_count = 0
+        self._reselection_event: dict | None = None
+        self._last_reselection_time_seconds: float | None = None
+        self._last_reselection_roi: tuple[float, float, float, float] | None = None
+        self._last_reselection_sample_count = 0
+        self._clear_reselection()
         self._clear_calibration()
         if roi is not None:
             box = self._manual_box(roi)
@@ -113,6 +161,13 @@ class SeatDetector:
         self._identity_initialized = False
         self._away = False
         self._departure_started_ms = None
+        self._departure_confirmation_started_ms = None
+        self._departure_event = None
+        self._no_toy_started_ms = None
+        self._toy_trigger = None
+        self._mediapipe_detected = None
+        self._clear_reselection()
+        self._reselection_event = None
         if not preserve_reference:
             self._seat_roi = None
             self._baseline_anchor = None
@@ -121,6 +176,11 @@ class SeatDetector:
             self._manual_deadline_ms = None
             self._last_timestamp_ms = None
             self._control_timestamp_ms = None
+            self._reference_version = 0
+            self._reselection_count = 0
+            self._last_reselection_time_seconds = None
+            self._last_reselection_roi = None
+            self._last_reselection_sample_count = 0
 
     def cancel(self, timestamp_ms: int) -> None:
         """Clear the seat and open a source-time manual replacement window."""
@@ -131,6 +191,13 @@ class SeatDetector:
         self._reference_source = None
         self._away = False
         self._departure_started_ms = None
+        self._departure_confirmation_started_ms = None
+        self._departure_event = None
+        self._no_toy_started_ms = None
+        self._toy_trigger = None
+        self._mediapipe_detected = None
+        self._clear_reselection()
+        self._reselection_event = None
         self._clear_calibration()
         self._manual_started_ms = timestamp_ms
         self._manual_deadline_ms = timestamp_ms + self.config.manual_window_seconds * 1000
@@ -275,11 +342,77 @@ class SeatDetector:
         self._box_samples: list[np.ndarray] = []
         self._displacement_ratio: float | None = None
 
-    def _freeze(self, box: np.ndarray, source: str) -> None:
+    def _freeze(self, box: np.ndarray, source: str, *, preserve_history: bool = False) -> None:
         self._seat_roi = box.copy()
         self._baseline_anchor = (box[:2] + box[2:]) / 2
         self._reference_source = source
+        self._reference_version += 1
         self._clear_calibration()
+        self._no_toy_started_ms = None
+        self._departure_started_ms = None
+        self._departure_confirmation_started_ms = None
+        self._departure_event = None
+        self._away = False
+        self._clear_reselection(clear_history=not preserve_history)
+        self._reselection_event = None
+
+    def _clear_reselection(self, *, clear_history: bool = True) -> None:
+        self._reselect_started_ms: int | None = None
+        if clear_history:
+            self._reselect_history: deque[tuple[int, np.ndarray]] = deque()
+            self._reselect_coverage_started_ms: int | None = None
+
+    def _record_observed_box(self, box: np.ndarray, timestamp_ms: int) -> None:
+        """Retain real boxes independently of the IoU band and pose quality.
+
+        Coverage is tracked separately: the sample at exactly t-average is
+        excluded from the arithmetic mean without losing proof of a full
+        observation interval. Missing/invalid frames and source gaps clear it.
+        """
+        if self._reselect_coverage_started_ms is None:
+            self._reselect_coverage_started_ms = timestamp_ms
+        self._reselect_history.append((timestamp_ms, box.copy()))
+        cutoff = timestamp_ms - self.config.reselect_average_seconds * 1000
+        while self._reselect_history and self._reselect_history[0][0] <= cutoff:
+            self._reselect_history.popleft()
+
+    def _history_seconds(self, timestamp_ms: int) -> float:
+        return (0.0 if self._reselect_coverage_started_ms is None else
+                min(self.config.reselect_average_seconds,
+                    (timestamp_ms-self._reselect_coverage_started_ms)/1000))
+
+    def _observe_reselection(self, box: np.ndarray, timestamp_ms: int, iou: float) -> float:
+        """Replace only after band duration, full history, and trusted return."""
+        if not self.config.reselect_iou_min <= iou <= self.config.reselect_iou_max:
+            self._clear_reselection(clear_history=False)
+            return iou
+        if self._reselect_started_ms is None:
+            self._reselect_started_ms = timestamp_ms
+        cutoff = timestamp_ms - self.config.reselect_average_seconds * 1000
+        elapsed = (timestamp_ms-self._reselect_started_ms)/1000
+        if (elapsed < self.config.reselect_seconds
+                or self._history_seconds(timestamp_ms) < self.config.reselect_average_seconds
+                or len(self._reselect_history) < self.config.min_samples):
+            return iou
+        previous_roi = self.seat_roi
+        sample_count = len(self._reselect_history)
+        replacement = np.mean([sample for _, sample in self._reselect_history], axis=0)
+        self._freeze(replacement, "automatic_reselection")
+        self._reselection_count += 1
+        self._last_reselection_time_seconds = timestamp_ms/1000
+        self._last_reselection_roi = self.seat_roi
+        self._last_reselection_sample_count = sample_count
+        new_iou = self._iou(box, self._seat_roi)
+        self._reselection_event = {
+            "source_time_seconds": timestamp_ms/1000,
+            "previous_roi": list(previous_roi), "new_roi": list(self.seat_roi),
+            "previous_iou": iou, "new_iou": new_iou,
+            "band_seconds": elapsed,
+            "average_start_exclusive_seconds": cutoff/1000,
+            "average_end_inclusive_seconds": timestamp_ms/1000,
+            "sample_count": sample_count,
+        }
+        return new_iou
 
     def _result(self, state: str, detail: str, timestamp_ms: int,
                 iou: float | None = None) -> SeatResult:
@@ -294,34 +427,76 @@ class SeatDetector:
                           calibration_seconds=elapsed,
                           calibration_samples=len(self._box_samples),
                           manual_remaining_seconds=self.manual_remaining_seconds(timestamp_ms),
-                          reference_source=self._reference_source)
+                          reference_source=self._reference_source,
+                          no_toy_seconds=(0.0 if self._no_toy_started_ms is None
+                                          else (timestamp_ms-self._no_toy_started_ms)/1000),
+                          toy_trigger=self._toy_trigger,
+                          mediapipe_detected=self._mediapipe_detected,
+                          departure_condition_seconds=held,
+                          departure_condition_active=self._departure_started_ms is not None,
+                          reference_version=self._reference_version,
+                          reselect_band_seconds=(self._reselection_event["band_seconds"]
+                              if self._reselection_event else 0.0 if self._reselect_started_ms is None
+                              else (timestamp_ms-self._reselect_started_ms)/1000),
+                          reselect_sample_count=(self._reselection_event["sample_count"]
+                              if self._reselection_event else len(self._reselect_history)),
+                          reselection_count=self._reselection_count,
+                          reselection_event=self._reselection_event,
+                          reselect_history_seconds=(self.config.reselect_average_seconds
+                              if self._reselection_event else self._history_seconds(timestamp_ms)),
+                          return_required=self._away,
+                          last_reselection_time_seconds=self._last_reselection_time_seconds,
+                          last_reselection_roi=self._last_reselection_roi,
+                          last_reselection_sample_count=self._last_reselection_sample_count,
+                          departure_event=self._departure_event)
 
     def _unknown(self, detail: str, timestamp_ms: int) -> SeatResult:
         self._departure_started_ms = None
+        self._departure_confirmation_started_ms = None
+        self._no_toy_started_ms = None
+        self._clear_reselection()
         if not self.baseline_ready:
             self._clear_calibration()
         return self._result("unknown", detail, timestamp_ms)
 
     def update(self, pose: MappedPose | None, track: TrackObservation | None,
                timestamp_ms: int, baseline_scale: float | None = None,
-               frame_shape: Any = None, identity_key: Any = None) -> SeatResult:
+               frame_shape: Any = None, identity_key: Any = None, *,
+               toy_trigger: bool | None = None,
+               mediapipe_detected: bool | None = None) -> SeatResult:
         # baseline_scale remains accepted for callers of the old shoulder rule.
         timestamp_ms = self._timestamp(timestamp_ms)
+        if toy_trigger is not True and toy_trigger is not False and toy_trigger is not None:
+            raise ValueError("toy_trigger must be bool or None")
+        if (mediapipe_detected is not True and mediapipe_detected is not False
+                and mediapipe_detected is not None):
+            raise ValueError("mediapipe_detected must be bool or None")
         if self._last_timestamp_ms is not None and timestamp_ms <= self._last_timestamp_ms:
             raise ValueError("seat timestamps must increase strictly")
         if self._control_timestamp_ms is not None and timestamp_ms < self._control_timestamp_ms:
             raise ValueError("seat update cannot precede the latest control time")
         gap = None if self._last_timestamp_ms is None else timestamp_ms - self._last_timestamp_ms
         self._last_timestamp_ms = timestamp_ms
+        self._reselection_event = None
+        self._departure_event = None
+        self._toy_trigger = toy_trigger
+        self._mediapipe_detected = (pose is not None if mediapipe_detected is None
+                                    else mediapipe_detected)
         key = (identity_key if identity_key is not None
                else track.track_id if track is not None else self._identity_key)
         if self._identity_initialized and key != self._identity_key:
             self._clear_calibration()
             self._away = False
             self._departure_started_ms = None
+            self._departure_confirmation_started_ms = None
+            self._no_toy_started_ms = None
+            self._clear_reselection()
         self._identity_key, self._identity_initialized = key, True
         if gap is not None and gap > self.config.max_gap_seconds * 1000:
             self._departure_started_ms = None
+            self._departure_confirmation_started_ms = None
+            self._no_toy_started_ms = None
+            self._clear_reselection()
             if not self.baseline_ready:
                 self._clear_calibration()
         if track is None or not track.observed:
@@ -336,6 +511,7 @@ class SeatDetector:
             if np.any(np.minimum(box[2:], frame_box[2:]) <= np.maximum(box[:2], frame_box[:2])):
                 return self._unknown("person_box_outside_frame", timestamp_ms)
         center = (box[:2] + box[2:]) / 2
+        self._record_observed_box(box, timestamp_ms)
         if not self.baseline_ready:
             restarted = False
             if self._initial_center is not None:
@@ -358,22 +534,64 @@ class SeatDetector:
                           "awaiting_manual_deadline" if stable else
                           "collecting_stable_observed_boxes")
                 return self._result("calibrating", detail, timestamp_ms)
-            self._freeze(np.mean(np.asarray(self._box_samples), axis=0), "automatic")
+            self._freeze(np.mean(np.asarray(self._box_samples), axis=0), "automatic",
+                         preserve_history=True)
             self._manual_started_ms = None
             self._manual_deadline_ms = None
         iou = self._iou(box, self._seat_roi)
         if iou is None:
             return self._unknown("invalid_box_iou", timestamp_ms)
-        if iou < self.config.iou_threshold:
+        # A confirmed departure cannot be erased by an automatic reference
+        # update. First require the observed return geometry and trusted pose.
+        if self._away:
+            returned = (iou >= self.config.iou_threshold
+                        and self._inside(center, self._seat_roi)
+                        and self._head_shoulders_valid(pose, box, frame_box))
+            if returned:
+                self._away = False
+            else:
+                self._clear_reselection(clear_history=False)
+        if not self._away:
+            iou = self._observe_reselection(box, timestamp_ms, iou)
+        # Departure is now solely a continuous interval of observed low IoU.
+        # Toy/MediaPipe values remain diagnostic and cannot reset this clock.
+        low_iou = iou < self.config.iou_threshold
+        no_toy_trigger = toy_trigger is not True
+        if low_iou and no_toy_trigger:
+            if self._no_toy_started_ms is None:
+                self._no_toy_started_ms = timestamp_ms
+        else:
+            self._no_toy_started_ms = None
+        if low_iou:
             if self._departure_started_ms is None:
                 self._departure_started_ms = timestamp_ms
+        else:
+            self._departure_started_ms = None
+            self._departure_confirmation_started_ms = None
+        departure_ready = (self._departure_started_ms is not None
+                        and timestamp_ms-self._departure_started_ms
+                        >= self.config.departure_seconds * 1000)
+        if low_iou:
+            if not departure_ready:
+                return self._result("candidate", "awaiting_departure_conditions", timestamp_ms, iou)
             self._away = True
-            return self._result("away", "box_iou_below_threshold", timestamp_ms, iou)
+            if self._departure_confirmation_started_ms != self._departure_started_ms:
+                self._departure_confirmation_started_ms = self._departure_started_ms
+                self._departure_event = {
+                    "source_time_seconds": timestamp_ms/1000,
+                    "condition_start_seconds": self._departure_started_ms/1000,
+                    "iou": iou,
+                    "seat_roi": list(self.seat_roi),
+                    "reference_version": self._reference_version,
+                }
+            return self._result("away", "box_iou_low_and_departure_duration", timestamp_ms, iou)
         if self._away:
+            # Keep the trusted return check, but never emit active departure
+            # after the low-IoU condition has ceased to hold.
             if not self._inside(center, self._seat_roi):
-                return self._result("away", "awaiting_box_center_return", timestamp_ms, iou)
+                return self._result("candidate", "awaiting_box_center_return", timestamp_ms, iou)
             if not self._head_shoulders_valid(pose, box, frame_box):
-                return self._result("away", "awaiting_return_pose", timestamp_ms, iou)
+                return self._result("candidate", "awaiting_return_pose", timestamp_ms, iou)
             self._away = False
         self._departure_started_ms = None
         return self._result("seated", "observed_box_inside_seat", timestamp_ms, iou)

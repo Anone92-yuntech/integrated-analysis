@@ -42,7 +42,7 @@ class BehaviorEngine:
             self.seat_roi = self.seat.seat_roi
         return accepted
 
-    def update(self, analysis, frame_shape):
+    def update(self, analysis, frame_shape, *, toy_trigger=None, mediapipe_detected=None):
         key = (analysis.selection_generation, analysis.target_id)
         if key != self._selection_key:
             self.motion.reset()
@@ -61,15 +61,20 @@ class BehaviorEngine:
         track = next((t for t in analysis.tracks
                       if t.track_id == analysis.target_id and t.observed), None)
         pose = analysis.pose if track is not None and analysis.state != 'uncertain' else None
+        if mediapipe_detected is None:
+            mediapipe_detected = pose is not None
         motion = self.motion.update(pose, analysis.timestamp_ms, scale=scale,
                                     bbox=track.bbox if track is not None else None)
-        # Box-based departure remains independent of MediaPipe validity or a
-        # pose-anchor rejection. A rejected pose still cannot confirm return.
+        # Departure uses real-box IoU only; toy and pose remain diagnostics.
+        # Trusted pose is still needed for return after confirmed departure.
         seat = self.seat.update(pose, track, analysis.timestamp_ms,
-                                frame_shape=frame_shape, identity_key=key)
+                                frame_shape=frame_shape, identity_key=key,
+                                toy_trigger=toy_trigger, mediapipe_detected=mediapipe_detected)
         self.seat_roi = seat.seat_roi
         statuses = {'head_shake': motion.head_state,
                     'left_wave': motion.left_state, 'right_wave': motion.right_state}
+        # Each hand summarizes its own rolling window. Stroke times need not
+        # coincide, only both independent recent histories must qualify.
         if motion.left_state == motion.right_state == 'active':
             both = 'active'
         elif 'unknown' in (motion.left_state, motion.right_state):
@@ -90,6 +95,7 @@ class BehaviorEngine:
         metrics = dict(motion.metrics)
         metrics.update({'head_turn_count': motion.turn_count,
                         'seat_iou_threshold': self.seat_config.iou_threshold,
+                        'seat_departure_seconds': self.seat_config.departure_seconds,
                         'posture': asdict(posture) if posture else None,
                         'seat': asdict(seat), 'tracking_state': analysis.state,
                         'tracking_detail': analysis.detail,

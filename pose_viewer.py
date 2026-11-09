@@ -121,12 +121,20 @@ def to_display(points, frame_shape):
     return np.asarray(points, dtype=float) * [width / source_w, height / source_h] + [left, top]
 
 
-@lru_cache(maxsize=8)
-def _font(size):
-    for candidate in (Path("C:/Windows/Fonts/msjh.ttc"), Path("C:/Windows/Fonts/msyh.ttc")):
+@lru_cache(maxsize=32)
+def _font(size, bold=False):
+    candidates = []
+    if bold:
+        candidates.extend(("msjhbd.ttc", "msyhbd.ttc"))
+    candidates.extend(("msjh.ttc", "msyh.ttc"))
+    for name in candidates:
+        candidate = Path("C:/Windows/Fonts") / name
         if candidate.is_file():
-            return ImageFont.truetype(str(candidate), size=size)
-    return ImageFont.truetype("DejaVuSans.ttf", size=size)
+            try:
+                return ImageFont.truetype(str(candidate), size=size)
+            except OSError:
+                continue
+    return ImageFont.truetype("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf", size=size)
 
 
 def _reason(text):
@@ -136,21 +144,25 @@ def _reason(text):
 
 
 @lru_cache(maxsize=512)
-def _wrapped_lines(text, size, width):
-    """Measure a complete line first; cache static labels and long filenames."""
-    font = _font(size)
+def _wrapped_lines(text, size, width, bold=False):
+    """Wrap with matching font advance and ink bounds; cache repeated labels."""
+    font = _font(size, bold=bold)
+
+    def measured_width(value):
+        left, _, right, _ = font.getbbox(value)
+        return max(font.getlength(value), right - left)
+
     result = []
     for paragraph in str(text).split('\n'):
-        if draw_length := font.getlength(paragraph):
-            if draw_length <= width:
-                result.append(paragraph)
-                continue
-        elif not paragraph:
+        if not paragraph:
             result.append('')
+            continue
+        if measured_width(paragraph) <= width:
+            result.append(paragraph)
             continue
         buffer = ''
         for character in paragraph:
-            if buffer and font.getlength(buffer + character) > width:
+            if buffer and measured_width(buffer + character) > width:
                 result.append(buffer)
                 buffer = character
             else:

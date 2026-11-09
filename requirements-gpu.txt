@@ -1,0 +1,4 @@
+# CUDA 12.x / cuDNN 9; compatible with the documented PyTorch cu128 wheels.
+# ORT >=1.27 uses CUDA 13 by default, so do not remove this version pin.
+-r requirements.txt
+onnxruntime-gpu==1.26.0

@@ -33,6 +33,15 @@ VALUE_FIELDS = ("toy_interaction", "emotion", *BODY_NAMES, *COUNT_FIELDS,
                 "selection_partial", "unselected", "toy_second_counts_json")
 WINDOW_FIELDS = ("window_start_seconds", "window_end_seconds", "target_id",
                  "selection_generation", *VALUE_FIELDS)
+SEAT_FRAME_FIELDS = (
+    "seat_reselect_band_seconds", "seat_reselect_history_seconds",
+    "seat_reselect_sample_count", "seat_reselection_count",
+    "seat_last_reselection_time_seconds", "seat_last_reselection_sample_count",
+    "seat_last_reselection_roi", "seat_reselection_event", "seat_departure_event",
+)
+SEAT_VALUE_FIELDS = (
+    *SEAT_FRAME_FIELDS[:7], "seat_reselection_events_json", "seat_departure_events_json",
+)
 KNOWN_STATES = {"active", "normal", "unknown", "calibrating", "candidate"}
 
 
@@ -97,7 +106,54 @@ def _reader(path, required):
 def _new_group():
     return {"frames": 0, "neutral": 0, "positive": 0, "missing": 0,
             "toy_seconds": defaultdict(Counter), "body_active": Counter(),
-            "body_normal": Counter()}
+            "body_normal": Counter(), "seat_latest": None,
+            "seat_reselections": [], "seat_departures": []}
+
+
+def _seat_empty():
+    return dict(seat_reselect_band_seconds=0.0, seat_reselect_history_seconds=0.0,
+                seat_reselect_sample_count=0, seat_reselection_count=0,
+                seat_last_reselection_time_seconds=None, seat_last_reselection_sample_count=0,
+                seat_last_reselection_roi=None)
+
+
+def _roi_json(value, field):
+    result = json.loads(value)
+    if result is not None and (not isinstance(result, list) or len(result) != 4
+            or any(isinstance(n, bool) or not isinstance(n, (int, float)) or not math.isfinite(n) for n in result)
+            or result[2] <= result[0] or result[3] <= result[1]):
+        raise ValueError(f"{field}: expected null or a positive finite xyxy box")
+    return result
+
+
+def _seat_frame(raw, time):
+    latest = _seat_empty()
+    for name in SEAT_FRAME_FIELDS[:6]:
+        if name == "seat_last_reselection_time_seconds" and raw[name] == "":
+            latest[name] = None
+        elif name.endswith("_seconds"):
+            latest[name] = _number(raw[name], name)
+        else:
+            latest[name] = _integer(raw[name], name)
+    update_time = latest["seat_last_reselection_time_seconds"]
+    if update_time is not None and update_time > time + 1e-8:
+        raise ValueError("seat last-update time cannot be later than its frame")
+    latest["seat_last_reselection_roi"] = _roi_json(raw["seat_last_reselection_roi"], "seat_last_reselection_roi")
+    events = []
+    for name in SEAT_FRAME_FIELDS[-2:]:
+        event = None if raw[name] == "" else json.loads(raw[name])
+        if event is not None:
+            if not isinstance(event, dict):
+                raise ValueError(f"{name}: expected an event object or blank")
+            event_time = event.get("source_time_seconds")
+            if (isinstance(event_time, bool) or not isinstance(event_time, (int, float))
+                    or not math.isfinite(event_time)
+                    or not math.isclose(event_time, time, rel_tol=0, abs_tol=1e-8)):
+                raise ValueError(f"{name}: event must belong to the confirming source frame")
+            # Reject NaN/Infinity anywhere in an otherwise parseable event.
+            json.dumps(event, allow_nan=False)
+        events.append(event)
+    return latest, events[0], events[1]
 
 
 def _read_frames(path, errors):
@@ -107,6 +163,7 @@ def _read_frames(path, errors):
     discarded_unselected = 0
     previous_index, previous_time = -1, -1.0
     stream, reader = _reader(path, FRAME_FIELDS)
+    seat_available = set(SEAT_FRAME_FIELDS) <= set(reader.fieldnames)
     with stream:
         for line, raw in enumerate(reader, 2):
             try:
@@ -126,7 +183,8 @@ def _read_frames(path, errors):
                     raise ValueError("frame_index is duplicated or not strictly increasing")
                 if time <= previous_time:
                     raise ValueError("time_seconds is duplicated or not strictly increasing")
-            except ValueError as exc:
+                seat = _seat_frame(raw, time) if seat_available else None
+            except (ValueError, TypeError, json.JSONDecodeError) as exc:
                 errors.add(str(exc), file="frames", line=line)
                 continue
             previous_index, previous_time = index, time
@@ -138,6 +196,13 @@ def _read_frames(path, errors):
                 group.update(first_time=time, first_index=index)
             group.update(last_time=time, last_index=index)
             group["frames"] += 1
+            if seat is not None:
+                latest, reselection, departure = seat if target is not None else (_seat_empty(), None, None)
+                group["seat_latest"] = latest
+                if reselection is not None:
+                    group["seat_reselections"].append(reselection)
+                if departure is not None:
+                    group["seat_departures"].append(departure)
             seconds = group["toy_seconds"][math.floor(time)]
             if target is None:
                 group["missing"] += 1
@@ -159,7 +224,7 @@ def _read_frames(path, errors):
                     group["body_active"][name] += 1
                 elif raw[name] == "normal":
                     group["body_normal"][name] += 1
-    return groups, bucket_totals, parsed_count, discarded_unselected
+    return groups, bucket_totals, parsed_count, discarded_unselected, seat_available
 
 
 def _expected(group, target, total):
@@ -223,6 +288,22 @@ def _read_value(raw, field):
     return _integer(raw[field], field)
 
 
+def _read_seat_value(raw, field):
+    if field == "seat_last_reselection_roi":
+        return _roi_json(raw[field], field)
+    if field.endswith("_events_json"):
+        value = json.loads(raw[field])
+        if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+            raise ValueError(f"{field}: expected a JSON event list")
+        json.dumps(value, allow_nan=False)
+        return value
+    if field == "seat_last_reselection_time_seconds" and raw[field] == "":
+        return None
+    if field.endswith("_seconds"):
+        return _number(raw[field], field)
+    return _integer(raw[field], field)
+
+
 def verify_windows(frames_csv, windows_csv):
     """Return a JSON-serializable audit; do not modify inputs or run inference."""
     errors = _Errors()
@@ -239,12 +320,20 @@ def verify_windows(frames_csv, windows_csv):
         },
     }
     try:
-        groups, totals, frame_count, discarded = _read_frames(frames_csv, errors)
+        groups, totals, frame_count, discarded, seat_available = _read_frames(frames_csv, errors)
         report.update(checked_frame_rows=frame_count, expected_window_rows=len(groups),
                       unselected_evidence_discarded_frames=discarded)
         seen = set()
         previous_bucket = -1
         stream, reader = _reader(windows_csv, WINDOW_FIELDS)
+        seat_recomputed = seat_available and set(SEAT_VALUE_FIELDS) <= set(reader.fieldnames)
+        report["seat_diagnostics_recomputed"] = seat_recomputed
+        if seat_recomputed:
+            report["compared_fields"].extend(SEAT_VALUE_FIELDS)
+        else:
+            reason = ("legacy frame CSV lacks complete seat diagnostic inputs" if not seat_available
+                      else "legacy window CSV lacks complete seat diagnostic outputs")
+            report["not_recomputed"].update(dict.fromkeys(SEAT_VALUE_FIELDS, reason))
         with stream:
             for line, raw in enumerate(reader, 2):
                 report["checked_window_rows"] += 1
@@ -268,9 +357,14 @@ def verify_windows(frames_csv, windows_csv):
                     if key not in groups:
                         raise ValueError("window identity has no corresponding observed source frames")
                     expected = _expected(groups[key], target, totals[bucket])
+                    if seat_recomputed:
+                        expected.update(groups[key]["seat_latest"])
+                        expected["seat_reselection_events_json"] = groups[key]["seat_reselections"]
+                        expected["seat_departure_events_json"] = groups[key]["seat_departures"]
                     for field, expected_value in expected.items():
                         try:
-                            actual = _read_value(raw, field)
+                            actual = (_read_seat_value(raw, field) if field in SEAT_VALUE_FIELDS
+                                      else _read_value(raw, field))
                             matches = (math.isclose(actual, expected_value, rel_tol=1e-9, abs_tol=1e-8)
                                        if isinstance(expected_value, float) else actual == expected_value)
                             if not matches:

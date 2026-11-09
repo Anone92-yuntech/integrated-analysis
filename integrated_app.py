@@ -38,11 +38,11 @@ from window_log import WindowLog, WINDOW_SPEC
 
 WINDOW_NAME = 'Integrated expression and behavior analysis'
 BODY_FIELDS = ('head_shake', 'both_wave', 'table_rest', 'seat_leave')
-LABELS = {'head_shake': '搖頭', 'both_wave': '雙手同時揮舞',
-          'table_rest': '疑似趴桌', 'seat_leave': '離開座位區'}
+LABELS = {'head_shake': '搖頭', 'both_wave': '雙手水平搖晃',
+          'table_rest': '趴桌', 'seat_leave': '離開座位區'}
 EMOTIONS = {0: '0 中性', 1: '1 正向', 2: '2 無偵測'}
 STATES = {'active': '成立', 'normal': '未成立', 'unknown': '無法判斷',
-          'calibrating': '校正中', 'candidate': '持續觀察'}
+          'calibrating': '校正中', 'candidate': '候選'}
 
 
 def sha256(path):
@@ -79,7 +79,10 @@ def build_parser():
     parser.add_argument('--frame-log', action='store_true', help='Also save per-frame diagnostic evidence')
     parser.add_argument('--device', choices=('auto', 'cpu', 'cuda'), default='auto',
                         help='PyTorch device for toy and expression models')
-    parser.add_argument('--detector-device', choices=('auto', 'cpu', 'cuda'), default='cpu')
+    parser.add_argument('--detector-device', choices=('auto', 'cpu', 'cuda'), default='auto',
+                        help='Person detector device; auto tries CUDA then reports CPU fallback')
+    parser.add_argument('--detector-backend', choices=('auto', 'opencv', 'onnxruntime'), default='auto',
+                        help='Person inference backend; auto uses ONNX Runtime for CUDA, OpenCV for CPU')
     parser.add_argument('--toy-model', type=project_path, default=ROOT / 'models' / 'best.pt')
     parser.add_argument('--emotion-model', type=project_path, default=ROOT / 'models' / 'best_transfer_model.pth')
     parser.add_argument('--pose-model', type=project_path, default=ROOT / 'models' / 'pose_landmarker_lite.task')
@@ -89,9 +92,26 @@ def build_parser():
     parser.add_argument('--landmark-confidence', type=float, default=.7)
     parser.add_argument('--pose-recovery-seconds', type=float, default=2.0)
     parser.add_argument('--pose-reselect-seconds', type=float, default=10.0)
+    parser.add_argument('--motion-window-seconds', type=float, default=2.0)
+    parser.add_argument('--head-calibration-seconds', type=float, default=.5)
+    parser.add_argument('--shake-threshold', type=float, default=.15)
+    parser.add_argument('--shake-min-interval', type=float, default=.15)
+    parser.add_argument('--shake-min-turns', type=int, default=4)
+    parser.add_argument('--wave-min-amplitude', type=float, default=.05)
+    parser.add_argument('--wave-relative-span-ratio', type=float, default=.8)
+    parser.add_argument('--wave-required-other-segments', type=int, default=2)
+    parser.add_argument('--wave-max-segment-seconds', type=float, default=.25)
+    parser.add_argument('--wave-horizontal-vertical-ratio', type=float, default=1.5)
     parser.add_argument('--seat-baseline-seconds', type=float, default=10.0)
     parser.add_argument('--seat-max-displacement-ratio', type=float, default=.25)
     parser.add_argument('--seat-iou-threshold', type=float, default=.5)
+    parser.add_argument('--seat-departure-seconds', '--seat-no-toy-seconds',
+                        dest='seat_departure_seconds', type=float, default=2.0,
+                        help='Continuous observed IoU below threshold required for departure; legacy flag is an alias')
+    parser.add_argument('--seat-reselect-iou-min', type=float, default=.5)
+    parser.add_argument('--seat-reselect-iou-max', type=float, default=.7)
+    parser.add_argument('--seat-reselect-seconds', type=float, default=5.0)
+    parser.add_argument('--seat-reselect-average-seconds', type=float, default=10.0)
     parser.add_argument('--toy-iou-threshold', type=float, default=0.0)
     return parser
 
@@ -105,6 +125,8 @@ def parse_args(argv=None):
         config = json.loads(known.settings.read_text(encoding='utf-8-sig'))
         if not isinstance(config, dict):
             parser.error('settings must be a flat JSON object')
+        if 'seat_no_toy_seconds' in config:
+            config.setdefault('seat_departure_seconds', config.pop('seat_no_toy_seconds'))
         allowed = {action.dest: action for action in parser._actions if action.dest != 'help'}
         unknown = set(config) - set(allowed)
         if unknown:
@@ -125,6 +147,7 @@ def parse_args(argv=None):
     elif known.settings != ROOT / 'settings.json':
         parser.error(f'Settings file missing: {known.settings}')
     args = parser.parse_args(argv)
+    args.seat_no_toy_seconds = args.seat_departure_seconds  # legacy callers
     if args.max_frames is not None and args.max_frames < 1:
         parser.error('--max-frames must be positive')
     if not math.isfinite(args.start_seconds) or args.start_seconds < 0:
@@ -132,6 +155,18 @@ def parse_args(argv=None):
     if args.target_id is not None and args.target_id < 1:
         parser.error('--target-id must be positive')
     return args
+
+
+def build_motion_config(args):
+    """Use the same effective motion configuration for inference and metadata."""
+    fields = ('head_calibration_seconds', 'shake_threshold', 'shake_min_interval',
+              'shake_min_turns', 'wave_min_amplitude', 'wave_relative_span_ratio',
+              'wave_required_other_segments', 'wave_max_segment_seconds',
+              'wave_horizontal_vertical_ratio')
+    defaults = MotionConfig()
+    values = {name: getattr(args, name, getattr(defaults, name)) for name in fields}
+    return MotionConfig(window_seconds=getattr(args, 'motion_window_seconds', 2.0),
+                        confidence=args.landmark_confidence, **values)
 
 
 def display_roi_to_source(rectangle, frame_shape):
@@ -154,6 +189,62 @@ def draw_box(canvas, box, frame_shape, color, label=''):
                     cv2.FONT_HERSHEY_SIMPLEX, .55, color, 1, cv2.LINE_AA)
 
 
+def _sidebar_layout(entries, width=420, height=1080):
+    """Measure bold glyphs before drawing; keep every line inside the panel."""
+    padding = 20
+    available = width - 2 * padding
+    for scale in (1.0, .95, .9, .85, .8, .75, .7, .65, .6):
+        layout, y = [], padding
+        for value, size, color, max_lines in entries:
+            size = max(12, round(size * scale))
+            font = display._font(size, bold=True)
+            lines = list(display._wrapped_lines(value, size, available, bold=True))
+            if len(lines) > max_lines:
+                lines = lines[:max_lines]
+                last = lines[-1]
+                while last and font.getlength(last + '…') > available - 4:
+                    last = last[:-1]
+                lines[-1] = last + '…'
+            for line in lines:
+                left, top, right, bottom = font.getbbox(line or ' ')
+                # Pillow's default anchor includes ascender offsets; compensate
+                # so the measured ink, including Chinese strokes, starts at y.
+                layout.append((line, font, color, padding-left, y-top,
+                               (padding, y, padding+right-left, y+bottom-top)))
+                y += max(size, bottom-top) + max(5, round(7 * scale))
+        if y <= height - padding:
+            return layout
+    if any(limit > 1 for _, _, _, limit in entries):
+        return _sidebar_layout([(value, size, color, 1)
+                                for value, size, color, _ in entries], width, height)
+    raise ValueError('Sidebar text exceeds the available display area')
+
+
+def _render_sidebar(entries):
+    panel = Image.new('RGB', (420, 1080), (22, 25, 31))
+    painter = ImageDraw.Draw(panel)
+    for line, font, color, x, y, _ in _sidebar_layout(entries):
+        painter.text((x, y), line, font=font, fill=color)
+    return panel
+
+
+def preview_window_size():
+    """Leave room for the Windows taskbar, title bar and window borders."""
+    work_width, work_height = 1440, 900
+    if os.name == 'nt':
+        import ctypes
+        from ctypes import wintypes
+        work = wintypes.RECT()
+        try:
+            # SPI_GETWORKAREA only reads the primary monitor's usable area.
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work), 0):
+                work_width, work_height = work.right-work.left, work.bottom-work.top
+        except (OSError, AttributeError):
+            pass
+    scale = min(1.0, max(1, work_width-80)/1920, max(1, work_height-120)/1080)
+    return max(1, round(1920*scale)), max(1, round(1080*scale))
+
+
 def render_preview(frame, attention, behavior, emotion, path, fps, processing_fps,
                    engine, notice='', paused=False, id_text=None, latest_row=None):
     analysis = attention.tracking
@@ -166,48 +257,66 @@ def render_preview(frame, attention, behavior, emotion, path, fps, processing_fp
         draw_box(canvas, emotion.face_bbox, frame.shape, (180, 180, 255), 'FACE')
     if behavior.seat.seat_roi is not None:
         draw_box(canvas, behavior.seat.seat_roi, frame.shape, (60, 220, 255), 'FIXED SEAT')
-    panel = Image.new('RGB', (420, 1080), (22, 25, 31))
-    painter = ImageDraw.Draw(panel)
-    y = 16
+    entries = []
 
-    def text(value, size=22, color=(228, 232, 239), gap=8):
-        nonlocal y
-        for line in display._wrapped_lines(str(value), size, 388):
-            painter.text((16, y), line, font=display._font(size), fill=color)
-            y += size + gap
+    def text(value, size=24, color=(228, 232, 239), max_lines=3):
+        entries.append((str(value), size, color, max_lines))
 
     text('表情與行為整合分析', 28, (110, 208, 255))
-    text(path.name, 18)
-    text(f'影片 {analysis.timestamp_ms/1000:.2f} 秒  / FPS {fps:.2f}', 18)
-    text(f'處理 {processing_fps:.1f} FPS', 18)
+    text(path.name, 22, max_lines=2)
+    text(f'影片 {analysis.timestamp_ms/1000:.2f} 秒  / FPS {fps:.2f}', 22)
+    text(f'處理 {processing_fps:.1f} FPS', 22)
     text(f'目標 ID {analysis.target_id} ／代次 {analysis.selection_generation}')
     observed = [t.track_id for t in analysis.tracks if t.observed]
-    text('可選 ID：' + ', '.join(map(str, observed)), 18)
-    text('表情：' + EMOTIONS[emotion.label], 24)
+    text('可選 ID：' + ', '.join(map(str, observed)), 22, max_lines=2)
+    text('表情：' + EMOTIONS[emotion.label], 26)
     if emotion.probability is not None:
-        text(f'正向分數 {emotion.probability:.3f}', 18)
+        text(f'正向分數 {emotion.probability:.3f}', 22)
     text('玩具觸發：' + ('未知' if attention.playing is None else '是' if attention.playing else '否'))
     for name in BODY_FIELDS:
         state = behavior.statuses[name]
-        text(f'{LABELS[name]}：{STATES.get(state, state)}', 22,
+        text(f'{LABELS[name]}：{STATES.get(state, state)}', 24,
              (255, 194, 90) if state == 'active' else (228, 232, 239))
+    if behavior.seat.detail == 'awaiting_departure_conditions':
+        text(f'離座條件連續：{behavior.seat.departure_condition_seconds:.1f} / '
+             f'{engine.seat.config.departure_seconds:g} 秒', 22, (255, 194, 90))
     if engine.seat.baseline_ready:
-        text('座位：已固定', 20, (120, 235, 170))
-    else:
+        suffix = f'／自動更新 {behavior.seat.reselection_count} 次'
+        text('座位：已固定' + suffix, 24, (120, 235, 170))
+        text(f'座位更新計時：{behavior.seat.reselect_band_seconds:.1f} / '
+             f'{engine.seat.config.reselect_seconds:g} 秒', 22)
+        text(f'更新資料：{behavior.seat.reselect_history_seconds:.1f} / '
+             f'{engine.seat.config.reselect_average_seconds:g} 秒，'
+             f'{behavior.seat.reselect_sample_count} 框', 20)
+        if behavior.seat.return_required:
+            text('座位更新：等待頭肩與人物框確認歸席', 20, (255, 194, 90))
+        if behavior.seat.last_reselection_time_seconds is not None:
+            text(f'最近更新：{behavior.seat.last_reselection_time_seconds:.2f} 秒，'
+                 f'{behavior.seat.last_reselection_sample_count} 框', 20)
+            text('新座位框：' + ', '.join(f'{v:.0f}' for v in
+                 behavior.seat.last_reselection_roi), 20, max_lines=2)
+    elif engine.seat.manual_available(analysis.timestamp_ms):
         remaining = engine.seat.manual_remaining_seconds(analysis.timestamp_ms)
-        text(f'座位：校正中／手動剩餘 {remaining:.1f} 秒', 18)
+        text(f'座位：可手動框選，剩餘 {remaining:.1f} 秒', 22)
+    else:
+        text('座位：自動校正中', 24)
+        text(f'需連續 {engine.seat.config.baseline_seconds:g} 秒穩定', 22)
     if latest_row:
-        text('已完成 5 秒窗口：' + str(latest_row.get('window_start_seconds', '')), 18)
-    text('空白：暫停  I：輸入目標 ID', 18)
-    text('R：重新選人  C：取消座位', 18)
-    text('S：手動座位（取消後 10 秒內）', 18)
-    text('N：下一部  Q / Esc：結束', 18)
+        start, end = latest_row['window_start_seconds'], latest_row['window_end_seconds']
+        suffix = '（部分資料）' if latest_row.get('Partial_Window') else ''
+        text(f'最近彙整窗口：{start:g}–{end:g} 秒{suffix}', 22)
+    text('空白：暫停  I：輸入座標 ID', 22)
+    text('R：重新選人  C：取消座位', 22)
+    text('S：手選座位（取消後 10 秒內）', 22)
+    text('N：下一部  Q / Esc：結束', 22)
     if paused:
-        text('已暫停，影片時間不推進', 20, (255, 205, 100))
+        text('已暫停，影片時間不推進', 22, (255, 205, 100))
     if id_text is not None:
-        text(f'輸入 ID：{id_text}_  Enter 確認', 22, (255, 205, 100))
+        shown_id = id_text if len(id_text) <= 32 else '…' + id_text[-32:]
+        text(f'輸入 ID：{shown_id}_  Enter 確認', 22, (255, 205, 100))
     if notice:
-        text(notice, 18, (255, 205, 100))
+        text(notice, 22, (255, 205, 100))
+    panel = _render_sidebar(entries)
     canvas[:, 1500:] = cv2.cvtColor(np.asarray(panel), cv2.COLOR_RGB2BGR)
     return canvas
 
@@ -262,12 +371,12 @@ def interact(render, analyzer, engine, timestamp_ms, frame_shape, controls, dela
             analyzer.reset_selection()
             engine.reset()
             controls.append({'time_seconds': timestamp_ms/1000, 'action': 'reselect'})
-            notice = '已重選，固定座位保留，下一影格開始收集'
+            notice = '已重選，固定座位保留，下一影格開始'
             continue
         if key in (ord('c'), ord('C')):
             engine.clear_seat(timestamp_ms)
             controls.append({'time_seconds': timestamp_ms/1000, 'action': 'cancel_seat'})
-            notice = '已取消座位；10 秒影片時間內可按 S 框選'
+            notice = '已取消座位；10 秒內按 S 框選'
             continue
         if key in (ord('s'), ord('S')):
             if not engine.seat.manual_available(timestamp_ms):
@@ -281,7 +390,7 @@ def interact(render, analyzer, engine, timestamp_ms, frame_shape, controls, dela
             roi = display_roi_to_source(rectangle, frame_shape)
             if roi is not None and engine.set_seat_roi(roi, timestamp_ms, frame_shape):
                 controls.append({'time_seconds': timestamp_ms/1000, 'action': 'manual_seat', 'roi': roi})
-                notice = '手動座位已立即固定'
+                notice = '手選座位已固定'
             else:
                 notice = '取消或無效框，繼續收集穩定追蹤框'
             continue
@@ -297,7 +406,8 @@ def play_video(path, detector, toy_model, emotion_predictor, args, pipeline_conf
     metadata_path = prefix.with_name(prefix.name + '_metadata.json')
     frame_path = prefix.with_name(prefix.name + '_frames.csv') if args.frame_log else None
     video_path = prefix.with_name(prefix.name + '_annotated.mp4') if args.export_video else None
-    metadata = {'schema_version': 1, 'video': str(path), 'controls': [], 'end_reason': 'error'}
+    metadata = {'schema_version': 2, 'video': str(path), 'controls': [],
+                'seat_reselections': [], 'seat_departures': [], 'end_reason': 'error'}
     capture, pipeline = None, None
     stream, frame_stream, writer, analyzer, logger = None, None, None, None, None
     processed, last_timestamp, last_frame_index = 0, None, None
@@ -306,9 +416,10 @@ def play_video(path, detector, toy_model, emotion_predictor, args, pipeline_conf
     action, end_reason = 'continue', 'error'
     try:
         capture = cv2.VideoCapture(str(path))
+        motion_config = build_motion_config(args)
         metadata.update({
                 'pipeline': asdict(pipeline_config), 'seat': asdict(seat_config),
-                'motion': asdict(MotionConfig(confidence=args.landmark_confidence)),
+                'motion': asdict(motion_config),
                 'emotion_labels': {'0': 'neutral', '1': 'positive', '2': 'no_detection'},
                 'emotion_missing_rule': 'valid frames must exceed half of each ID/generation group; ties are 2',
                 'window_rule': 'fixed source [0,5),[5,10); rows per target_id and selection_generation',
@@ -318,7 +429,23 @@ def play_video(path, detector, toy_model, emotion_predictor, args, pipeline_conf
                 'seat_rule': (f'{seat_config.baseline_seconds:g} continuous observed-box seconds, '
                               f'center distance <={seat_config.max_displacement_ratio:g} initial width; '
                               'arithmetic mean; frozen across reselections; '
-                              f'IoU threshold {seat_config.iou_threshold:g}'),
+                              f'IoU threshold {seat_config.iou_threshold:g}; departure requires '
+                              f'{seat_config.departure_seconds:g} continuous source seconds below threshold; '
+                              'toy/pose cues do not gate departure; only real valid person boxes; '
+                              'IoU return/person loss/gap/identity/reference changes reset clock; '
+                              f'continuous IoU in [{seat_config.reselect_iou_min:g}, '
+                              f'{seat_config.reselect_iou_max:g}] for {seat_config.reselect_seconds:g}s '
+                              f'updates seat when full {seat_config.reselect_average_seconds:g}s valid '
+                              'history and minimum samples are available; average interval is '
+                              '(t-average_seconds,t]; confirmed departure requires trusted return first'),
+                'wave_rule': (f'independent horizontal strokes per hand in last {motion_config.window_seconds:g}s; '
+                             f'maximum plus {motion_config.wave_required_other_segments} other spans '
+                             f'>=max(maximum*{motion_config.wave_relative_span_ratio:g},'
+                             f'{motion_config.wave_min_amplitude:g}) normalized by fixed shoulder width; '
+                             f'all selected durations strictly <{motion_config.wave_max_segment_seconds:g}s; '
+                             f'horizontal range >={motion_config.wave_horizontal_vertical_ratio:g} vertical; '
+                             'both hands stroke times may differ within the rolling window; '
+                             'legacy Hz/cycles/minimum-duration/maximum-amplitude gates are inactive'),
                 'toy_model_names': toy_model.names,
                 'device': str(emotion_predictor.device), 'detector': detector.provenance,
                 'models': {str(p.name): {'path': str(p), 'sha256': sha256(p)}
@@ -342,13 +469,21 @@ def play_video(path, detector, toy_model, emotion_predictor, args, pipeline_conf
             frame_index = round(args.start_seconds*fps)
         pipeline = TrackingPipeline(detector, args.pose_model, fps, pipeline_config)
         analyzer = AttentionAnalyzer(toy_model, pipeline, fps, iou_threshold=args.toy_iou_threshold)
-        engine = BehaviorEngine(MotionConfig(confidence=args.landmark_confidence), seat_config)
+        engine = BehaviorEngine(motion_config, seat_config)
         stream = csv_path.open('x', encoding='utf-8-sig', newline='')
         logger = WindowLog(stream)
         frame_fields = ['frame_index', 'time_seconds', 'target_id', 'selection_generation',
                         'toy_trigger', 'emotion', 'positive_probability', *BODY_FIELDS,
                         'seat_roi', 'seat_calibration_seconds', 'seat_calibration_samples',
                         'seat_displacement_ratio', 'seat_reference_source', 'seat_detail',
+                        'seat_iou', 'seat_no_toy_seconds',
+                        'seat_mediapipe_detected', 'seat_departure_condition_seconds',
+                        'seat_departure_condition_active',
+                        'seat_reference_version', 'seat_reselect_band_seconds',
+                        'seat_reselect_history_seconds', 'seat_return_required',
+                        'seat_reselect_sample_count', 'seat_reselection_count', 'seat_reselection_event',
+                        'seat_last_reselection_time_seconds', 'seat_last_reselection_sample_count',
+                        'seat_last_reselection_roi', 'seat_departure_event', 'left_wave', 'right_wave',
                         'tracking_state', 'emotion_detail', 'toy_detail']
         if frame_path:
             frame_stream = frame_path.open('x', encoding='utf-8-sig', newline='')
@@ -371,10 +506,24 @@ def play_video(path, detector, toy_model, emotion_predictor, args, pipeline_conf
                 counts['timestamp_fallback_frames'] += 1
             timestamp = max(0 if last_timestamp is None else last_timestamp+1, round(timestamp))
             attention = analyzer.process(frame, timestamp, frame_index)
-            behavior = engine.update(attention.tracking, frame.shape)
+            mediapipe_detected = (attention.tracking.pose is not None
+                                  and attention.tracking.state != 'uncertain')
+            behavior = engine.update(attention.tracking, frame.shape, toy_trigger=attention.playing,
+                                     mediapipe_detected=mediapipe_detected)
+            if behavior.seat.reselection_event:
+                metadata['seat_reselections'].append({**behavior.seat.reselection_event,
+                    'target_id': attention.tracking.target_id,
+                    'selection_generation': attention.tracking.selection_generation,
+                    'reference_version': behavior.seat.reference_version,
+                    'reselection_count': behavior.seat.reselection_count})
+            if behavior.seat.departure_event:
+                metadata['seat_departures'].append({**behavior.seat.departure_event,
+                    'target_id': attention.tracking.target_id,
+                    'selection_generation': attention.tracking.selection_generation})
             emotion = emotion_predictor.process(frame, attention)
             logger.add(timestamp, attention.tracking.target_id, attention.tracking.selection_generation,
-                       attention.playing, emotion.label, behavior.statuses, source_frame_index=frame_index)
+                       attention.playing, emotion.label, behavior.statuses, source_frame_index=frame_index,
+                       seat_diagnostics=asdict(behavior.seat))
             counts[f'emotion_{emotion.label}'] += 1
             counts['toy_trigger_frames'] += attention.playing is True
             counts.update(name for name in BODY_FIELDS if behavior.statuses[name] == 'active')
@@ -390,6 +539,26 @@ def play_video(path, detector, toy_model, emotion_predictor, args, pipeline_conf
                     seat_displacement_ratio=behavior.seat.displacement_ratio,
                     seat_reference_source=behavior.seat.reference_source,
                     seat_detail=behavior.seat.detail, tracking_state=attention.tracking.state,
+                    seat_iou=behavior.seat.iou, seat_no_toy_seconds=behavior.seat.no_toy_seconds,
+                    seat_mediapipe_detected=(int(behavior.seat.mediapipe_detected)
+                                             if behavior.seat.mediapipe_detected is not None else ''),
+                    seat_departure_condition_seconds=behavior.seat.departure_condition_seconds,
+                    seat_departure_condition_active=int(behavior.seat.departure_condition_active),
+                    seat_reference_version=behavior.seat.reference_version,
+                    seat_reselect_band_seconds=behavior.seat.reselect_band_seconds,
+                    seat_reselect_history_seconds=behavior.seat.reselect_history_seconds,
+                    seat_return_required=int(behavior.seat.return_required),
+                    seat_reselect_sample_count=behavior.seat.reselect_sample_count,
+                    seat_reselection_count=behavior.seat.reselection_count,
+                    seat_reselection_event=(json.dumps(behavior.seat.reselection_event)
+                                           if behavior.seat.reselection_event else ''),
+                    seat_last_reselection_time_seconds=behavior.seat.last_reselection_time_seconds,
+                    seat_last_reselection_sample_count=behavior.seat.last_reselection_sample_count,
+                    seat_last_reselection_roi=json.dumps(behavior.seat.last_reselection_roi),
+                    seat_departure_event=(json.dumps(behavior.seat.departure_event)
+                                          if behavior.seat.departure_event else ''),
+                    left_wave=behavior.statuses.get('left_wave', 'unknown'),
+                    right_wave=behavior.statuses.get('right_wave', 'unknown'),
                     emotion_detail=emotion.detail, toy_detail=attention.detail))
             last_timestamp, last_frame_index = timestamp, frame_index
             processed += 1
@@ -528,14 +697,21 @@ def main(argv=None):
             require_posture_landmarks=False)
         seat_config = SeatConfig(baseline_seconds=args.seat_baseline_seconds,
             max_displacement_ratio=args.seat_max_displacement_ratio, iou_threshold=args.seat_iou_threshold,
+            departure_seconds=args.seat_departure_seconds,
+            reselect_iou_min=args.seat_reselect_iou_min,
+            reselect_iou_max=args.seat_reselect_iou_max,
+            reselect_seconds=args.seat_reselect_seconds,
+            reselect_average_seconds=args.seat_reselect_average_seconds,
             confidence=args.landmark_confidence)
         emotion = DanEmotionPredictor(args.emotion_model, device=args.device)
         toy = YOLO(str(args.toy_model))
         toy.to(str(emotion.device))
-        detector = PersonDetector(args.detector_model, args.detector_device)
+        detector = PersonDetector(args.detector_model, args.detector_device,
+                                  backend=args.detector_backend)
+        print(f'Person detector: {detector.provenance["runtime"]} / {detector.device}')
         if not args.headless:
             cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
-            cv2.resizeWindow(WINDOW_NAME, 1920, 1080)
+            cv2.resizeWindow(WINDOW_NAME, *preview_window_size())
         failures = 0
         for path in videos:
             try:

@@ -7,8 +7,8 @@
       "source_sha256": "2684c36ca1227daab8911818d8b271a5dba3b67c501a5cb362447c24fa3b9bda",
       "integrated_path": "person_detector.py",
       "initial_integrated_sha256": "2684c36ca1227daab8911818d8b271a5dba3b67c501a5cb362447c24fa3b9bda",
-      "adapted": false,
-      "integrated_sha256": "2684c36ca1227daab8911818d8b271a5dba3b67c501a5cb362447c24fa3b9bda"
+      "adapted": true,
+      "integrated_sha256": "23fd9aaa1e48c9a760a63c737f2bcbb580ec224f4c207116eeb9e81740b38d2c"
     },
     {
       "source_project": "attention",
@@ -25,7 +25,7 @@
       "source_sha256": "9525ce4cfb552bc280f8e8896104ec0822c50b16f5c01342fd3bbed13a615034",
       "integrated_path": "target_selection.py",
       "initial_integrated_sha256": "ce99eb83d24acf913c373543906625a238db4ca8eae731e49923e4303ac1fe8a",
-      "adapted": true,
+      "adapted": false,
       "integrated_sha256": "ce99eb83d24acf913c373543906625a238db4ca8eae731e49923e4303ac1fe8a"
     },
     {
@@ -43,7 +43,7 @@
       "source_sha256": "c7fdc7859bdf86817302aba3630be18216ea3002554d9f038379d6ded03366dc",
       "integrated_path": "tracking_pipeline.py",
       "initial_integrated_sha256": "356e2aa45bcdc88e90b17987f7d3b1fe3d4c30c86086a203009d2d67bbb3694f",
-      "adapted": true,
+      "adapted": false,
       "integrated_sha256": "356e2aa45bcdc88e90b17987f7d3b1fe3d4c30c86086a203009d2d67bbb3694f"
     },
     {
@@ -88,8 +88,8 @@
       "source_sha256": "d43afc3d249cadc04dce26093ec4f31104baa4f4c2254a5de7a19119ca88701c",
       "integrated_path": "motion_detection.py",
       "initial_integrated_sha256": "d43afc3d249cadc04dce26093ec4f31104baa4f4c2254a5de7a19119ca88701c",
-      "adapted": false,
-      "integrated_sha256": "d43afc3d249cadc04dce26093ec4f31104baa4f4c2254a5de7a19119ca88701c"
+      "adapted": true,
+      "integrated_sha256": "f8522b09c180a30ddc3aff8fc0dbb8fb56d005b29d0258c0e9bd54ba1a2d092d"
     },
     {
       "source_project": "medispipe_final",
@@ -98,7 +98,7 @@
       "integrated_path": "behavior_engine.py",
       "initial_integrated_sha256": "580027ccb1a7c7c0717723354f1d0994deaeb597661a05d86eac19dd4741a60f",
       "adapted": true,
-      "integrated_sha256": "580027ccb1a7c7c0717723354f1d0994deaeb597661a05d86eac19dd4741a60f"
+      "integrated_sha256": "154764ef1afb50ac56f9fc4f0c64161f354c5400094a55e1913c59d7d3daf417"
     },
     {
       "source_project": "medispipe_final",
@@ -107,7 +107,7 @@
       "integrated_path": "seat_detection.py",
       "initial_integrated_sha256": "81cbae7cfb00f42e1fb94ec82ba4aceda4a20b462a27a08372f468f0e7671768",
       "adapted": true,
-      "integrated_sha256": "81cbae7cfb00f42e1fb94ec82ba4aceda4a20b462a27a08372f468f0e7671768"
+      "integrated_sha256": "82fafd33daaf77a65c5cf09370e29726f009774aa23ef2665c79e921761a2982"
     },
     {
       "source_project": "medispipe_final",
@@ -116,7 +116,7 @@
       "integrated_path": "pose_viewer.py",
       "initial_integrated_sha256": "e6f80069bf5b73d02188d40efb59c32b6923297e4ca9495e4fe90aa6f2ac49f0",
       "adapted": true,
-      "integrated_sha256": "e6f80069bf5b73d02188d40efb59c32b6923297e4ca9495e4fe90aa6f2ac49f0"
+      "integrated_sha256": "f57d8ba50028a993bbf7dfeddb7ecba59bace1a85db29cfec34436679a0f095f"
     },
     {
       "source_project": "DAN",
@@ -149,24 +149,32 @@
   "dataset_policy": "No shared dataset copied or changed. Inference labels 0/1/2; shared training labels remain 0/1.",
   "ocsort_provenance": "vendor/ocsort/PROVENANCE.json",
   "source_integrity_check": {
-    "unchanged": true,
-    "changed_files": []
+    "unchanged": false,
+    "changed_files": [
+      "medispipe_final/motion_detection.py",
+      "medispipe_final/behavior_engine.py",
+      "medispipe_final/seat_detection.py"
+    ],
+    "checked_files": 16,
+    "comparison": "against initial integration snapshot, not against this turn start",
+    "note": "Three medispipe_final files differ from the historical snapshot. This task edited only integrated_analysis; source-project edits were preserved."
   },
   "implementation_sha256": {
     "attention_engine.py": "e0eae555bcdd390b14480103323c8af36cd019743abbb562233265975f1ad4ae",
-    "behavior_engine.py": "580027ccb1a7c7c0717723354f1d0994deaeb597661a05d86eac19dd4741a60f",
+    "behavior_engine.py": "154764ef1afb50ac56f9fc4f0c64161f354c5400094a55e1913c59d7d3daf417",
     "emotion_inference.py": "61cf657b22fc7bc0c8ef3998487b29fe0eef4b333383a5001f86c4d191a0c399",
     "fetch_models.py": "4a26599e5b63fceef0f83d4e36b83956308373e67cc212425c3311b0d8147085",
-    "integrated_app.py": "30c2fd9472dc736044f40811dad1301835d409158003098061127468bf8c9267",
-    "motion_detection.py": "d43afc3d249cadc04dce26093ec4f31104baa4f4c2254a5de7a19119ca88701c",
+    "integrated_app.py": "f986fded418b512822d892f67338b3453a09fe11a3add161cac0f2a2029dd45f",
+    "motion_detection.py": "f8522b09c180a30ddc3aff8fc0dbb8fb56d005b29d0258c0e9bd54ba1a2d092d",
     "ocsort_adapter.py": "e4f2ed7238318c18dd3884b072fe9707fe3871d5c8ca56549f25d4ca0e0bc1be",
-    "person_detector.py": "2684c36ca1227daab8911818d8b271a5dba3b67c501a5cb362447c24fa3b9bda",
-    "pose_viewer.py": "e6f80069bf5b73d02188d40efb59c32b6923297e4ca9495e4fe90aa6f2ac49f0",
+    "person_detector.py": "23fd9aaa1e48c9a760a63c737f2bcbb580ec224f4c207116eeb9e81740b38d2c",
+    "pose_viewer.py": "f57d8ba50028a993bbf7dfeddb7ecba59bace1a85db29cfec34436679a0f095f",
     "posture_detection.py": "f6895bae35b131ea94a4c4b012a429981c3c1a0359e2c3f92b9e8b3569358192",
-    "seat_detection.py": "81cbae7cfb00f42e1fb94ec82ba4aceda4a20b462a27a08372f468f0e7671768",
+    "seat_detection.py": "82fafd33daaf77a65c5cf09370e29726f009774aa23ef2665c79e921761a2982",
     "target_selection.py": "ce99eb83d24acf913c373543906625a238db4ca8eae731e49923e4303ac1fe8a",
     "tracking_pipeline.py": "356e2aa45bcdc88e90b17987f7d3b1fe3d4c30c86086a203009d2d67bbb3694f",
-    "verify_windows.py": "871111ae84a958897e35bd0012c696a70c5107f1e1e90662a8a2c676ded3143a",
-    "window_log.py": "2943a360960aadf7c32342c3c5f7acf246020c1ceeadb2c64eeb5d90ba95f7d4"
-  }
+    "verify_windows.py": "55692299c197f01c8eced8367209583238132cddfe1dda77451e16c0d97b6dce",
+    "window_log.py": "b4d13661be3db08b66528a2981b37b8135d852c969ba05ca2f4a8bd3b9efb9a7"
+  },
+  "rules_revision": "2026-11-09 horizontal strokes / pure IoU two-second departure / five-second seat update with ten-second history"
 }

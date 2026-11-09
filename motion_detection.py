@@ -9,6 +9,12 @@ initial neutral reference.  A rigid translation of the head is not a turn.
 ``shake_min_turns=4`` means four alternating arrivals at left/right extremes
 inside two seconds (L,R,L,R or R,L,R,L).  The first extreme counts as one.
 Missing observations never interpolate across the gap or contribute events.
+Horizontal wrist strokes use actual source observations in the last two
+seconds. A reversal must cover the minimum stroke span before it confirms a
+new direction, so smaller tracking wiggles do not split a stroke. The latest
+observed leg may count once its measured span reaches the minimum. Plateaus
+use the first arrival as the previous stroke's end and the last equal extreme
+as the following stroke's start, excluding the stationary pause between them.
 All thresholds are initial experimental settings requiring video validation.
 """
 
@@ -20,43 +26,53 @@ import math
 from typing import Any
 
 import numpy as np
-from scipy.signal import find_peaks
 
 
 @dataclass(frozen=True)
 class MotionConfig:
     window_seconds: float = 2.0
     shake_min_turns: int = 4
-    shake_threshold: float = 0.12
-    shake_min_interval: float = 0.12
+    shake_threshold: float = 0.15
+    shake_min_interval: float = 0.15
+    # Retained constructor/metadata fields for old callers. Frequency, cycle,
+    # total-duration, upper-amplitude and sample-count gates are inactive.
     wave_min_hz: float = 2.0
-    wave_min_amplitude: float = 0.03
+    wave_min_amplitude: float = 0.05
     wave_max_amplitude: float = 0.25
     wave_min_cycles: int = 3
     wave_min_seconds: float = 1.5
     confidence: float = 0.7
     max_gap_seconds: float = 0.2
-    head_calibration_seconds: float = 0.4
+    head_calibration_seconds: float = 0.5
     wave_min_samples: int = 12
+    wave_relative_span_ratio: float = 0.8
+    wave_max_segment_seconds: float = 0.25
+    wave_horizontal_vertical_ratio: float = 1.5
+    wave_required_other_segments: int = 2
 
     def __post_init__(self) -> None:
         positive = (
             "window_seconds", "shake_threshold", "shake_min_interval",
             "wave_min_hz", "wave_min_amplitude", "wave_max_amplitude",
             "wave_min_seconds", "max_gap_seconds", "head_calibration_seconds",
+            "wave_max_segment_seconds", "wave_horizontal_vertical_ratio",
         )
         for name in positive:
             value = getattr(self, name)
-            if not math.isfinite(value) or value <= 0:
+            if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive")
         if not math.isfinite(self.confidence) or not 0 <= self.confidence <= 1:
             raise ValueError("confidence must be between zero and one")
-        if self.shake_min_turns < 2 or self.wave_min_cycles < 1 or self.wave_min_samples < 4:
+        if self.shake_min_turns < 2 or self.wave_min_cycles < 1 or self.wave_min_samples < 1:
             raise ValueError("turns, cycles, and sample counts are too small")
-        if self.wave_min_amplitude >= self.wave_max_amplitude:
-            raise ValueError("minimum wave amplitude must be below maximum")
-        if self.wave_min_seconds > self.window_seconds:
-            raise ValueError("wave_min_seconds cannot exceed window_seconds")
+        if (isinstance(self.wave_relative_span_ratio, bool)
+                or not math.isfinite(self.wave_relative_span_ratio)
+                or not 0 < self.wave_relative_span_ratio <= 1):
+            raise ValueError("wave_relative_span_ratio must lie in (0,1]")
+        if (isinstance(self.wave_required_other_segments, bool)
+                or not isinstance(self.wave_required_other_segments, int)
+                or self.wave_required_other_segments < 1):
+            raise ValueError("wave_required_other_segments must be a positive integer")
 
 
 @dataclass
@@ -254,65 +270,106 @@ class MotionDetector:
             return "unknown", "wrist_or_shoulders_unavailable", {}
         if history:
             dt = t - history[-1][0]
-            step = float(np.linalg.norm(point - history[-1][1]))
-            if dt > self.config.max_gap_seconds + 1e-9 or (step > 0.35 and step / dt > 6):
+            if dt > self.config.max_gap_seconds + 1e-9:
                 history.clear()
-                return "unknown", "wrist_position_jump_or_gap", {}
+                return "unknown", "wrist_observation_gap", {}
         history.append((t, point.copy()))
         while history and t - history[0][0] > self.config.window_seconds + 1e-9:
             history.popleft()
         duration = t - history[0][0]
         metrics = {"valid_seconds": duration, "valid_samples": len(history)}
-        if duration + 1e-9 < self.config.wave_min_seconds or len(history) < self.config.wave_min_samples:
+        if len(history) < 2:
             return "calibrating", "collecting_wrist_motion", metrics
         times = np.asarray([entry[0] for entry in history])
         points = np.asarray([entry[1] for entry in history])
-        differences = np.diff(times)
-        interval = float(np.median(differences))
-        # A frequency near Nyquist is indistinguishable from aliasing.  Require
-        # at least four source observations per requested minimum cycle.
-        if interval <= 0 or np.max(differences) > 1 / (4 * self.config.wave_min_hz) + 1e-9:
-            return "unknown", "sampling_too_slow", metrics
-        uniform_times = np.linspace(times[0], times[-1], max(4, int(round(duration / interval)) + 1))
-        uniform_points = np.column_stack([np.interp(uniform_times, times, points[:, i]) for i in range(2)])
-        # Symmetric three-sample smoothing, without delayed timestamps or any
-        # interpolation over missing observations (those clear the history).
-        if len(uniform_times) >= 5:
-            uniform_points = (uniform_points[:-2] + uniform_points[1:-1] + uniform_points[2:]) / 3
-            uniform_times = uniform_times[1:-1]
-        centered = uniform_points - np.mean(uniform_points, axis=0)
-        _, singular, axes = np.linalg.svd(centered, full_matrices=False)
-        if not len(singular) or singular[0] < 1e-8:
-            metrics.update(amplitude=0.0, frequency_hz=0.0, cycles=0)
-            return "normal", "wrist_stationary", metrics
-        signal = centered @ axes[0]
-        amplitude = float(np.percentile(signal, 95) - np.percentile(signal, 5))
-        metrics["amplitude"] = amplitude
-        if not self.config.wave_min_amplitude <= amplitude <= self.config.wave_max_amplitude:
-            return "normal", "wrist_amplitude_outside_range", metrics
-        sample_interval = float(np.median(np.diff(uniform_times)))
-        prominence = self.config.wave_min_amplitude * 0.65
-        # Suppress isolated wiggles; do not impose a maximum movement frequency.
-        distance = max(1, int(round(0.06 / sample_interval)))
-        peaks, _ = find_peaks(signal, prominence=prominence, distance=distance)
-        troughs, _ = find_peaks(-signal, prominence=prominence, distance=distance)
-        extrema = sorted([(int(i), 1) for i in peaks] + [(int(i), -1) for i in troughs])
-        alternating: list[tuple[int, int]] = []
-        for index, sign in extrema:
-            if alternating and alternating[-1][1] == sign:
-                previous = alternating[-1][0]
-                if sign * signal[index] > sign * signal[previous]:
-                    alternating[-1] = (index, sign)
-            else:
-                alternating.append((index, sign))
-        cycles = max(0, (len(alternating) - 1) // 2)
-        hz = 0.0
-        elapsed = 0.0
-        if len(alternating) >= 3:
-            elapsed = uniform_times[alternating[-1][0]] - uniform_times[alternating[0][0]]
-            hz = (len(alternating) - 1) / (2 * elapsed) if elapsed > 0 else 0.0
-        metrics.update(frequency_hz=float(hz), cycles=cycles, activity_seconds=float(elapsed))
-        active = (cycles >= self.config.wave_min_cycles
-                  and hz + 1e-9 >= self.config.wave_min_hz
-                  and elapsed + 1e-9 >= self.config.wave_min_seconds)
-        return ("active", "fast_small_repeated_wrist_motion", metrics) if active else ("normal", "insufficient_wrist_cycles_or_frequency", metrics)
+        horizontal = float(np.ptp(points[:, 0]))
+        vertical = float(np.ptp(points[:, 1]))
+        segments = self._horizontal_segments(times, points[:, 0])
+        largest = max((segment["span"] for segment in segments), default=0.0)
+        required_span = max(largest * self.config.wave_relative_span_ratio,
+                            self.config.wave_min_amplitude)
+        # Find the actual maximum before applying the speed gate. A slower,
+        # larger stroke cannot be discarded to make smaller fast strokes pass.
+        maximum_index = next((i for i, segment in enumerate(segments)
+                              if abs(segment["span"] - largest) <= 1e-9
+                              and segment["duration_seconds"]
+                              < self.config.wave_max_segment_seconds - 1e-9), None)
+        qualified_other_count = 0
+        for i, segment in enumerate(segments):
+            segment["is_maximum"] = i == maximum_index
+            segment["span_qualified"] = segment["span"] + 1e-9 >= required_span
+            segment["duration_qualified"] = (segment["duration_seconds"]
+                                              < self.config.wave_max_segment_seconds - 1e-9)
+            segment["qualified_other"] = bool(i != maximum_index
+                                               and segment["span_qualified"]
+                                               and segment["duration_qualified"])
+            qualified_other_count += int(segment["qualified_other"])
+        horizontal_dominant = horizontal + 1e-9 >= self.config.wave_horizontal_vertical_ratio * vertical
+        metrics.update(amplitude=horizontal, horizontal_span=horizontal,
+                       vertical_span=vertical, maximum_segment_span=largest,
+                       required_segment_span=required_span,
+                       maximum_segment_index=maximum_index,
+                       qualified_other_segments=qualified_other_count,
+                       horizontal_dominant=horizontal_dominant, segments=segments)
+        if not segments:
+            return "normal", "insufficient_horizontal_span", metrics
+        if not horizontal_dominant:
+            return "normal", "motion_not_horizontal", metrics
+        if maximum_index is None:
+            return "normal", "maximum_horizontal_segment_too_slow", metrics
+        if qualified_other_count < self.config.wave_required_other_segments:
+            return "normal", "insufficient_matching_horizontal_segments", metrics
+        return "active", "repeated_fast_horizontal_strokes", metrics
+
+    def _horizontal_segments(self, times: np.ndarray, x: np.ndarray) -> list[dict]:
+        """Measured alternating strokes with minimum-span reversal hysteresis.
+
+        All endpoints are source observations. Flat extrema use the first
+        arrival to end one leg, then the last equal observation to start the
+        next. No smoothing, resampling, or synthetic endpoint is introduced.
+        The ongoing terminal leg is included if it already spans the minimum.
+        """
+        if len(x) < 2:
+            return []
+        minimum = self.config.wave_min_amplitude
+        epsilon = 1e-9
+        segments: list[dict] = []
+        direction = 0
+        low = high = 0
+        start = tip = tip_last = 0
+
+        def append_segment(finished: bool) -> None:
+            span = abs(float(x[tip] - x[start]))
+            if span + epsilon >= minimum:
+                segments.append({
+                    "start_seconds": float(times[start]),
+                    "end_seconds": float(times[tip]),
+                    "start_x": float(x[start]), "end_x": float(x[tip]),
+                    "span": span,
+                    "duration_seconds": float(times[tip] - times[start]),
+                    "direction": "right" if direction > 0 else "left",
+                    "completed": finished,
+                })
+
+        for i in range(1, len(x)):
+            if direction == 0:
+                if x[i] <= x[low] + epsilon:
+                    low = i
+                if x[i] >= x[high] - epsilon:
+                    high = i
+                if x[i] - x[low] + epsilon >= minimum:
+                    direction, start, tip, tip_last = 1, low, i, i
+                elif x[high] - x[i] + epsilon >= minimum:
+                    direction, start, tip, tip_last = -1, high, i, i
+                continue
+            if direction * (x[i] - x[tip]) > epsilon:
+                tip = tip_last = i
+            elif abs(float(x[i] - x[tip])) <= epsilon:
+                tip_last = i
+            elif direction * (x[tip] - x[i]) + epsilon >= minimum:
+                append_segment(True)
+                start, tip, tip_last = tip_last, i, i
+                direction = -direction
+        if direction:
+            append_segment(False)
+        return segments

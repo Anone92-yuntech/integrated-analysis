@@ -7,6 +7,7 @@ intervals describe actual observations, never an assumed five-second duration.
 from __future__ import annotations
 
 import csv
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import json
 import math
@@ -23,6 +24,8 @@ WINDOW_SPEC = {
     "toy_trigger_frames_per_source_second": 3,
     "toy_interactive_seconds_per_window": 3,
     "body_active_frames_per_window": 5,
+    "seat_departure_confirmation": "continuous valid observed-person IoU below threshold; confirmation events use the confirming frame's source time; candidate frames are never backfilled; see seat settings",
+    "seat_reference_reselection": "continuous IoU within inclusive band plus a complete valid observed-box averaging history; confirmed-away state requires trusted return before updates; see seat settings",
     "emotion_labels": {"0": "neutral", "1": "positive", "2": "missing"},
     "emotion_valid_ratio_required": "> 0.5 of this identity group's observed frames",
     "emotion_positive_frames_required": 5,
@@ -32,8 +35,17 @@ WINDOW_SPEC = {
     "observed_interval": "minimum and maximum actual sample timestamps; see observation_segments_json",
     "partial": "clip boundary, source gap, or identity group covering only part of a window",
     "missing_windows": "never synthesized",
+    "seat_diagnostics": "last observed diagnostics per identity/window; event lists contain only events confirmed inside that window, while last-update fields may describe an earlier window",
 }
 SPECIFICATION = WINDOW_SPEC
+
+SEAT_FIELDS = (
+    "seat_reselect_band_seconds", "seat_reselect_history_seconds",
+    "seat_reselect_sample_count", "seat_reselection_count",
+    "seat_last_reselection_time_seconds", "seat_last_reselection_sample_count",
+    "seat_last_reselection_roi", "seat_reselection_events_json",
+    "seat_departure_events_json",
+)
 
 FIELDNAMES = (
     "window_start_seconds", "window_end_seconds", "target_id", "selection_generation",
@@ -48,6 +60,7 @@ FIELDNAMES = (
     "emotion_missing_frames", "emotion_valid_ratio",
     *(name for behavior in BODY_FIELDS for name in
       (f"{behavior}_active_frames", f"{behavior}_valid_frames", f"{behavior}_unknown_frames")),
+    *SEAT_FIELDS,
 )
 
 
@@ -63,6 +76,67 @@ def _body_value(value: Any) -> bool | None:
     if value is None or value in ("unknown", "calibrating", "candidate"):
         return None
     raise ValueError(f"unsupported behavior status: {value!r}")
+
+
+def _seat_defaults() -> dict:
+    return {
+        "seat_reselect_band_seconds": 0.0,
+        "seat_reselect_history_seconds": 0.0,
+        "seat_reselect_sample_count": 0,
+        "seat_reselection_count": 0,
+        "seat_last_reselection_time_seconds": None,
+        "seat_last_reselection_sample_count": 0,
+        "seat_last_reselection_roi": None,
+    }
+
+
+def _seat_diagnostics(value: Mapping | None, timestamp_ms: float) -> tuple[dict, dict | None, dict | None]:
+    """Validate/copy a SeatResult mapping before consuming a source frame."""
+    result = _seat_defaults()
+    if value is None:
+        return result, None, None
+    if not isinstance(value, Mapping):
+        raise ValueError("seat_diagnostics must be a mapping or None")
+    for name in ("reselect_band_seconds", "reselect_history_seconds"):
+        number = value.get(name, 0.0)
+        if isinstance(number, bool) or not isinstance(number, (int, float)) or not math.isfinite(number) or number < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
+        result["seat_" + name] = float(number)
+    for name in ("reselect_sample_count", "reselection_count", "last_reselection_sample_count"):
+        number = value.get(name, 0)
+        if isinstance(number, bool) or not isinstance(number, int) or number < 0:
+            raise ValueError(f"{name} must be a nonnegative integer")
+        result["seat_" + name] = number
+    update_time = value.get("last_reselection_time_seconds")
+    if update_time is not None:
+        if (isinstance(update_time, bool) or not isinstance(update_time, (int, float))
+                or not math.isfinite(update_time) or not 0 <= update_time <= timestamp_ms / 1000 + 1e-8):
+            raise ValueError("last_reselection_time_seconds must be a past or current finite source time")
+        result["seat_last_reselection_time_seconds"] = float(update_time)
+    roi = value.get("last_reselection_roi")
+    if roi is not None:
+        if (not isinstance(roi, (list, tuple)) or len(roi) != 4
+                or any(isinstance(n, bool) or not isinstance(n, (int, float)) or not math.isfinite(n) for n in roi)
+                or roi[2] <= roi[0] or roi[3] <= roi[1]):
+            raise ValueError("last_reselection_roi must be a positive finite xyxy box or None")
+        result["seat_last_reselection_roi"] = list(roi)
+    events = []
+    for name in ("reselection_event", "departure_event"):
+        event = value.get(name)
+        if event is not None:
+            if not isinstance(event, Mapping):
+                raise ValueError(f"{name} must be a mapping or None")
+            event_time = event.get("source_time_seconds")
+            if (isinstance(event_time, bool) or not isinstance(event_time, (int, float))
+                    or not math.isfinite(event_time)
+                    or not math.isclose(event_time, timestamp_ms / 1000, rel_tol=0, abs_tol=1e-8)):
+                raise ValueError(f"{name} must belong to the current source frame")
+            try:
+                event = json.loads(_json(dict(event)))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} must contain finite JSON data") from exc
+        events.append(event)
+    return result, events[0], events[1]
 
 
 @dataclass
@@ -82,9 +156,17 @@ class _Group:
     body_valid: dict = field(default_factory=lambda: dict.fromkeys(BODY_FIELDS, 0))
     seconds: dict = field(default_factory=dict)
     segments: list = field(default_factory=list)
+    seat: dict = field(default_factory=_seat_defaults)
+    seat_reselections: list = field(default_factory=list)
+    seat_departures: list = field(default_factory=list)
 
-    def add(self, timestamp_ms, frame_index, playing, emotion, statuses, new_segment):
+    def add(self, timestamp_ms, frame_index, playing, emotion, statuses, new_segment, seat_diagnostics):
         self.frames += 1
+        self.seat, reselection, departure = seat_diagnostics
+        if reselection is not None:
+            self.seat_reselections.append(reselection)
+        if departure is not None:
+            self.seat_departures.append(departure)
         self.last_ms, self.last_index = timestamp_ms, frame_index
         if new_segment or not self.segments:
             self.segments.append({
@@ -159,6 +241,10 @@ class _Group:
             row[f"{name}_active_frames"] = self.body_active[name]
             row[f"{name}_valid_frames"] = self.body_valid[name]
             row[f"{name}_unknown_frames"] = self.frames - self.body_valid[name]
+        row.update(self.seat)
+        row["seat_last_reselection_roi"] = _json(self.seat["seat_last_reselection_roi"])
+        row["seat_reselection_events_json"] = _json(self.seat_reselections)
+        row["seat_departure_events_json"] = _json(self.seat_departures)
         return row
 
 
@@ -211,7 +297,7 @@ class WindowLog:
         return emitted
 
     def add(self, timestamp_ms, target_id, selection_generation, playing, emotion, statuses,
-            *, source_frame_index=None):
+            *, source_frame_index=None, seat_diagnostics=None):
         if self._finished:
             raise RuntimeError("cannot add after finish()")
         if (isinstance(timestamp_ms, bool) or not isinstance(timestamp_ms, (int, float))
@@ -233,9 +319,11 @@ class WindowLog:
         if isinstance(emotion, bool) or not isinstance(emotion, int) or emotion not in (0, 1, 2):
             raise ValueError("emotion must be 0, 1 or 2")
         states = {name: _body_value((statuses or {}).get(name)) for name in BODY_FIELDS}
+        seat_values = _seat_diagnostics(seat_diagnostics, timestamp_ms)
         if target_id is None:
             playing, emotion = None, 2
             states = dict.fromkeys(BODY_FIELDS)
+            seat_values = _seat_diagnostics(None, timestamp_ms)
         timestamp_ms = float(timestamp_ms)
         bucket = math.floor(timestamp_ms / (WINDOW_SECONDS * 1000))
         key = target_id, selection_generation
@@ -257,7 +345,7 @@ class WindowLog:
             self._groups[key] = _Group(target_id, selection_generation, timestamp_ms,
                                        timestamp_ms, source_frame_index, source_frame_index)
         self._groups[key].add(timestamp_ms, source_frame_index, playing, emotion, states,
-                              bucket_changed or gap or key != self._last_key)
+                              bucket_changed or gap or key != self._last_key, seat_values)
         self._bucket_frames += 1
         self._last_ms, self._last_key = timestamp_ms, key
         if source_frame_index is not None:
