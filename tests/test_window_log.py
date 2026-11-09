@@ -15,9 +15,15 @@ class WindowLogTests(unittest.TestCase):
         return WindowLog(stream, **kwargs), stream
 
     def add(self, log, t, *, target=1, generation=0, toy=None, emotion=2,
-            states=None, index=None):
+            states=None, index=None, seat=None):
         return log.add(t, target, generation, toy, emotion, states or {},
-                       source_frame_index=index)
+                       source_frame_index=index, seat_diagnostics=seat)
+
+    def seat(self, t=None, count=0, event=None, departure=None, **values):
+        return dict(last_reselection_time_seconds=t, reselection_count=count,
+                    last_reselection_sample_count=100 if t is not None else 0,
+                    last_reselection_roi=[10, 20, 110, 220] if t is not None else None,
+                    reselection_event=event, departure_event=departure, **values)
 
     def test_three_interactive_seconds_required(self):
         log, _ = self.make()
@@ -268,6 +274,103 @@ class WindowLogTests(unittest.TestCase):
         self.assertEqual(row["first_source_frame_index"], "12")
         self.assertEqual(json.loads(row["toy_second_counts_json"])["0"]["trigger_frames"], 1)
         self.assertEqual(WINDOW_SPEC["body_active_frames_per_window"], 5)
+
+    def test_absent_seat_diagnostics_have_explicit_empty_values(self):
+        log, _ = self.make()
+        self.add(log, 0)
+        row = log.finish(.1)[0]
+        self.assertEqual(row["seat_reselect_history_seconds"], 0)
+        self.assertEqual(row["seat_reselection_count"], 0)
+        self.assertIsNone(row["seat_last_reselection_time_seconds"])
+        self.assertEqual(json.loads(row["seat_last_reselection_roi"]), None)
+        self.assertEqual(json.loads(row["seat_reselection_events_json"]), [])
+        self.assertEqual(json.loads(row["seat_departure_events_json"]), [])
+
+    def test_seat_update_at_boundary_belongs_only_to_later_window(self):
+        log, _ = self.make(max_gap_seconds=10)
+        self.add(log, 4999, seat=self.seat(reselect_band_seconds=4.999))
+        event = dict(source_time_seconds=5.0, new_roi=[10, 20, 110, 220], sample_count=100)
+        first = self.add(log, 5000, seat=self.seat(5.0, 1, event,
+                          reselect_band_seconds=5, reselect_history_seconds=10,
+                          reselect_sample_count=100))[0]
+        second = log.finish(5.1)[0]
+        self.assertEqual(json.loads(first["seat_reselection_events_json"]), [])
+        self.assertEqual(json.loads(second["seat_reselection_events_json"]), [event])
+        self.assertEqual(second["seat_last_reselection_time_seconds"], 5)
+        self.assertEqual(second["seat_reselect_history_seconds"], 10)
+        self.assertEqual(second["seat_last_reselection_sample_count"], 100)
+
+    def test_seat_current_diagnostics_are_last_values_not_maxima(self):
+        log, _ = self.make()
+        self.add(log, 0, seat=self.seat(reselect_band_seconds=4, reselect_sample_count=20))
+        self.add(log, 100, seat=self.seat(reselect_band_seconds=0, reselect_sample_count=21))
+        row = log.finish(.2)[0]
+        self.assertEqual(row["seat_reselect_band_seconds"], 0)
+        self.assertEqual(row["seat_reselect_sample_count"], 21)
+
+    def test_seat_events_are_identity_isolated_and_history_is_not_repeated(self):
+        log, _ = self.make()
+        first_event = dict(source_time_seconds=1.0, sample_count=20, new_roi=[1, 2, 3, 4])
+        second_event = dict(source_time_seconds=2.0, sample_count=30, new_roi=[2, 3, 4, 5])
+        self.add(log, 1000, target=1, seat=self.seat(1, 1, first_event))
+        self.add(log, 2000, target=2, seat=self.seat(2, 2, second_event))
+        self.add(log, 2100, target=1, generation=1, seat=self.seat(2, 2))
+        rows = log.finish(2.2)
+        self.assertEqual([json.loads(r["seat_reselection_events_json"]) for r in rows],
+                         [[first_event], [second_event], []])
+        self.assertEqual(rows[2]["seat_last_reselection_time_seconds"], 2)
+        self.assertEqual(rows[2]["seat_reselection_count"], 2)
+
+    def test_two_updates_in_one_window_preserve_both_events(self):
+        log, _ = self.make()
+        events = [dict(source_time_seconds=t, sample_count=10) for t in (1.0, 2.0)]
+        for count, event in enumerate(events, 1):
+            self.add(log, event["source_time_seconds"] * 1000,
+                     seat=self.seat(event["source_time_seconds"], count, event))
+        row = log.finish(2.1)[0]
+        self.assertEqual(json.loads(row["seat_reselection_events_json"]), events)
+        self.assertEqual(row["seat_reselection_count"], 2)
+
+    def test_departure_event_keeps_confirmation_time_without_candidate_backfill(self):
+        log, _ = self.make()
+        for i in range(20):
+            self.add(log, i * 100, states={"seat_leave": "candidate"})
+        event = dict(source_time_seconds=2.0, condition_start_seconds=0.0, iou=.4)
+        self.add(log, 2000, states={"seat_leave": "active"}, seat=self.seat(departure=event))
+        for i in range(21, 24):
+            self.add(log, i * 100, states={"seat_leave": "active"})
+        row = log.finish(2.4)[0]
+        self.assertEqual(json.loads(row["seat_departure_events_json"]), [event])
+        self.assertEqual(row["seat_leave_active_frames"], 4)
+        self.assertEqual(row["seat_leave"], 0)
+
+    def test_seat_events_are_detached_from_mutable_input(self):
+        log, _ = self.make()
+        event = dict(source_time_seconds=1.0, new_roi=[1, 2, 3, 4])
+        seat = self.seat(1, 1, event)
+        self.add(log, 1000, seat=seat)
+        event["new_roi"][0] = 99
+        seat["last_reselection_roi"][0] = 99
+        row = log.finish(1.1)[0]
+        self.assertEqual(json.loads(row["seat_reselection_events_json"])[0]["new_roi"][0], 1)
+        self.assertEqual(json.loads(row["seat_last_reselection_roi"])[0], 10)
+
+    def test_stale_or_invalid_seat_event_does_not_consume_frame(self):
+        log, _ = self.make()
+        for invalid in (dict(reselection_event={"source_time_seconds": 0}),
+                        dict(reselect_sample_count=-1), dict(reselect_history_seconds=float("nan"))):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                self.add(log, 1000, seat=invalid)
+        self.add(log, 1000)
+        self.assertEqual(log.finish(1.1)[0]["frame_count"], 1)
+
+    def test_unselected_seat_diagnostics_cannot_mix_another_person_events(self):
+        log, _ = self.make()
+        self.add(log, 1000, target=None,
+                 seat=self.seat(1, 3, dict(source_time_seconds=1.0)))
+        row = log.finish(1.1)[0]
+        self.assertEqual(row["seat_reselection_count"], 0)
+        self.assertEqual(json.loads(row["seat_reselection_events_json"]), [])
 
 
 if __name__ == "__main__":

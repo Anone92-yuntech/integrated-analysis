@@ -57,7 +57,7 @@ class Analyzer:
 
     def _process(self, frame, timestamp, frame_index):
         tracking = NS(target_id=self.target_id, selection_generation=1,
-                      timestamp_ms=timestamp, state='locked',
+                      timestamp_ms=timestamp, state='locked', pose=None,
                       tracks=[NS(track_id=7, observed=True)])
         return NS(tracking=tracking, playing=True, detail='test_toy',
                   toy_boxes=[], hand_boxes=[])
@@ -149,6 +149,21 @@ class IntegratedAppTests(unittest.TestCase):
             with self.subTest(options=options), patch('sys.stderr'), self.assertRaises(SystemExit):
                 app.parse_args(['--settings', str(settings), *options])
 
+    def test_detector_backend_defaults_and_settings_overrides(self):
+        defaults = app.build_parser().parse_args([])
+        self.assertEqual((defaults.detector_backend, defaults.detector_device), ('auto', 'auto'))
+        settings = self.root / 'detector.json'
+        settings.write_text(json.dumps({'detector_backend': 'onnxruntime',
+                                        'detector_device': 'cuda'}), encoding='utf-8')
+        args = app.parse_args(['--settings', str(settings)])
+        self.assertEqual((args.detector_backend, args.detector_device), ('onnxruntime', 'cuda'))
+        args = app.parse_args(['--settings', str(settings), '--detector-backend', 'opencv',
+                               '--detector-device', 'cpu'])
+        self.assertEqual((args.detector_backend, args.detector_device), ('opencv', 'cpu'))
+        settings.write_text(json.dumps({'detector_backend': 'invalid'}), encoding='utf-8')
+        with patch('sys.stderr'), self.assertRaises(SystemExit):
+            app.parse_args(['--settings', str(settings)])
+
     def scenario(self, *, count=3, frame_log=True, export=False, target_id=7):
         args = app.build_parser().parse_args([])
         args.output = self.root / 'logs'
@@ -163,7 +178,7 @@ class IntegratedAppTests(unittest.TestCase):
         analyzer = Analyzer(pipeline)
         seat = NS(seat_roi=None)
         behavior = NS(seat=seat, reset=Mock())
-        behavior.update = Mock(side_effect=lambda analysis, shape: NS(
+        behavior.update = Mock(side_effect=lambda analysis, shape, *, toy_trigger=None, mediapipe_detected=None: NS(
             statuses=dict.fromkeys(app.BODY_FIELDS, 'normal'),
             seat=SeatResult('calibrating', 'test_seat', calibration_seconds=analysis.timestamp_ms/1000,
                             calibration_samples=1)))
@@ -206,7 +221,7 @@ class IntegratedAppTests(unittest.TestCase):
         self.assertEqual(metadata['counts']['emotion_0'], 3)
         self.assertEqual(metadata['end_reason'], 'max_frames')
         self.assertEqual(metadata['toy_model_names'], {'0': 'toy'})
-        self.assertIn('3 continuous', metadata['seat_rule'])
+        self.assertIn('2 continuous', metadata['seat_rule'])
         self.assertIn('<=0.2', metadata['seat_rule'])
         with next((self.root/'logs').glob('*_frames.csv')).open(encoding='utf-8-sig', newline='') as stream:
             rows = list(csv.DictReader(stream))
@@ -214,6 +229,124 @@ class IntegratedAppTests(unittest.TestCase):
         self.assertEqual([int(row['frame_index']) for row in rows], [0, 1, 2])
         self.assertEqual(rows[0]['seat_calibration_samples'], '1')
         self.assertEqual(rows[0]['seat_detail'], 'test_seat')
+
+    def test_toy_contact_evidence_is_forwarded_once_per_fresh_frame(self):
+        scenario = self.scenario()
+        process = scenario.analyzer._process
+        evidence = iter((True, False, None))
+
+        def analyze(*args):
+            result = process(*args)
+            result.playing = next(evidence)
+            return result
+
+        scenario.analyzer.process.side_effect = analyze
+        self.assertTrue(scenario.run())
+        calls = scenario.behavior.update.call_args_list
+        self.assertEqual([call.kwargs['toy_trigger'] for call in calls], [True, False, None])
+        with next((self.root/'logs').glob('*_frames.csv')).open(encoding='utf-8-sig', newline='') as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([row['toy_trigger'] for row in rows], ['1', '0', ''])
+        self.assertEqual([row['seat_no_toy_seconds'] for row in rows], ['0.0'] * 3)
+        metadata = self.read_metadata()
+        self.assertEqual(metadata['seat']['departure_seconds'], 2)
+        self.assertIn('toy/pose cues do not gate departure', metadata['seat_rule'])
+
+    def test_seat_no_toy_setting_can_be_overridden_by_cli(self):
+        settings = self.root / 'seat_contact.json'
+        settings.write_text(json.dumps({'seat_no_toy_seconds': 4}), encoding='utf-8')
+        self.assertEqual(app.parse_args(['--settings', str(settings)]).seat_no_toy_seconds, 4)
+        self.assertEqual(app.parse_args(['--settings', str(settings), '--seat-no-toy-seconds', '3']).seat_no_toy_seconds, 3)
+
+    def test_seat_reselection_setting_defaults_and_cli_override(self):
+        args = app.build_parser().parse_args([])
+        self.assertEqual((args.seat_reselect_iou_min, args.seat_reselect_iou_max,
+                          args.seat_reselect_seconds, args.seat_reselect_average_seconds),
+                         (.5, .7, 5, 10))
+        settings = self.root / 'seat_reselection.json'
+        settings.write_text(json.dumps({'seat_reselect_seconds': 20}), encoding='utf-8')
+        self.assertEqual(app.parse_args(['--settings', str(settings)]).seat_reselect_seconds, 20)
+        self.assertEqual(app.parse_args(['--settings', str(settings),
+                                        '--seat-reselect-seconds', '10']).seat_reselect_seconds, 10)
+
+    def test_motion_settings_reach_effective_config_and_cli_wins(self):
+        settings = self.root / 'motion_settings.json'
+        settings.write_text(json.dumps({'head_calibration_seconds': .7,
+            'shake_threshold': .18, 'wave_min_amplitude': .08,
+            'wave_max_segment_seconds': .22, 'wave_horizontal_vertical_ratio': 2}), encoding='utf-8')
+        args = app.parse_args(['--settings', str(settings), '--shake-threshold', '.16'])
+        config = app.build_motion_config(args)
+        self.assertEqual(config.head_calibration_seconds, .7)
+        self.assertEqual(config.shake_threshold, .16)
+        self.assertEqual(config.wave_min_amplitude, .08)
+        self.assertEqual(config.wave_max_segment_seconds, .22)
+        self.assertEqual(config.wave_horizontal_vertical_ratio, 2)
+
+    def test_confirmed_departure_event_is_in_default_csv_and_metadata(self):
+        scenario = self.scenario(frame_log=False)
+        event = {'source_time_seconds': .033, 'condition_start_seconds': 0,
+                 'iou': .2, 'seat_roi': [1, 2, 3, 4], 'reference_version': 1}
+
+        def update(analysis, shape, **kwargs):
+            return NS(statuses=dict.fromkeys(app.BODY_FIELDS, 'normal'),
+                      seat=SeatResult('away', 'fixture', departure_event=(event
+                          if analysis.timestamp_ms == 33 else None)))
+
+        scenario.behavior.update.side_effect = update
+        self.assertTrue(scenario.run())
+        metadata = self.read_metadata()
+        self.assertEqual(len(metadata['seat_departures']), 1)
+        self.assertEqual(metadata['seat_departures'][0]['source_time_seconds'], .033)
+        with next((self.root/'logs').glob('*_windows.csv')).open(encoding='utf-8-sig', newline='') as stream:
+            rows = list(csv.DictReader(stream))
+        selected = next(row for row in rows if row['target_id'] == '7')
+        self.assertEqual(json.loads(selected['seat_departure_events_json']), [event])
+        self.assertEqual(selected['seat_leave'], '0')  # exact event survives independently of five-active-frame summary
+
+    def test_seat_reselection_event_is_preserved_without_frame_log(self):
+        scenario = self.scenario(frame_log=False)
+        capture_get = scenario.capture.get
+        scenario.capture.get = lambda prop: (capture_get(prop) + 14967
+                                             if prop == app.cv2.CAP_PROP_POS_MSEC else capture_get(prop))
+        event = {'source_time_seconds': 15, 'previous_roi': [100, 100, 200, 300],
+                 'new_roi': [110, 100, 210, 300], 'previous_iou': .6, 'new_iou': 1.0,
+                 'band_seconds': 15, 'average_start_exclusive_seconds': 5,
+                 'average_end_inclusive_seconds': 15, 'sample_count': 300}
+
+        def update(analysis, shape, *, toy_trigger, mediapipe_detected):
+            return NS(statuses=dict.fromkeys(app.BODY_FIELDS, 'normal'),
+                      seat=SeatResult('seated', 'fixture', reference_version=2,
+                          reselection_count=1,
+                          reselection_event=event if analysis.timestamp_ms == 15000 else None))
+
+        scenario.behavior.update.side_effect = update
+        self.assertTrue(scenario.run())
+        metadata = self.read_metadata()
+        self.assertEqual(len(metadata['seat_reselections']), 1)
+        saved = metadata['seat_reselections'][0]
+        self.assertEqual(saved['previous_roi'], event['previous_roi'])
+        self.assertEqual(saved['new_roi'], event['new_roi'])
+        self.assertEqual(saved['target_id'], 7)
+        self.assertEqual(saved['selection_generation'], 1)
+        self.assertEqual(saved['reference_version'], 2)
+        self.assertEqual(saved['sample_count'], 300)
+        self.assertIsNone(metadata['files']['frames'])
+
+    def test_target_mediapipe_pose_detection_is_forwarded_independently_of_toy(self):
+        scenario = self.scenario()
+        process = scenario.analyzer._process
+        sources = iter(((object(), 'locked'), (None, 'locked'), (object(), 'uncertain')))
+
+        def analyze(*args):
+            result = process(*args)
+            result.tracking.pose, result.tracking.state = next(sources)
+            return result
+
+        scenario.analyzer.process.side_effect = analyze
+        self.assertTrue(scenario.run())
+        calls = scenario.behavior.update.call_args_list
+        self.assertEqual([call.kwargs['mediapipe_detected'] for call in calls], [True, False, False])
+        self.assertEqual([call.kwargs['toy_trigger'] for call in calls], [True, True, True])
 
     def test_metadata_preparation_failure_releases_capture(self):
         scenario = self.scenario()

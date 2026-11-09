@@ -52,6 +52,14 @@ class IntegratedSeatTests(unittest.TestCase):
         self.assertEqual(result.state, 'seated')
         return detector, result
 
+    def make_away(self, detector, start=300, **kwargs):
+        """Supply actual negative toy observations for the full departure gate."""
+        result = None
+        for ms in range(start, start + 3001, 100):
+            result = detector.update(None, shifted(300), ms, toy_trigger=False, **kwargs)
+        self.assertEqual(result.state, 'away')
+        return result
+
     def test_default_requires_ten_source_seconds_without_pose(self):
         detector = SeatDetector()
         self.assertEqual(detector.config.baseline_seconds, 10)
@@ -147,8 +155,10 @@ class IntegratedSeatTests(unittest.TestCase):
     def test_reference_survives_identity_change_loss_gap_and_r_reset(self):
         detector, before = self.calibrate(identity_key=(1, 1))
         detector.update(None, None, 300, identity_key=(2, None))
-        result = detector.update(None, shifted(300, track_id=8), 5000, identity_key=(2, 8))
-        self.assertEqual(result.state, 'away')
+        result = detector.update(None, shifted(300, track_id=8), 5000,
+                                 identity_key=(2, 8), toy_trigger=False)
+        self.assertEqual(result.state, 'candidate')
+        self.assertEqual(result.no_toy_seconds, 0)
         self.assertEqual(result.seat_roi, before.seat_roi)
         detector.reset()
         result = detector.update(None, track(track_id=9), 5100, identity_key=(3, 9))
@@ -157,8 +167,8 @@ class IntegratedSeatTests(unittest.TestCase):
 
     def test_identity_change_resets_old_subject_away_latch(self):
         detector, _ = self.calibrate(identity_key=(1, 1))
-        detector.update(None, shifted(300), 300, identity_key=(1, 1))
-        result = detector.update(None, track(track_id=2), 400, identity_key=(1, 2))
+        self.make_away(detector, identity_key=(1, 1))
+        result = detector.update(None, track(track_id=2), 3400, identity_key=(1, 2))
         self.assertEqual(result.state, 'seated')
 
     def test_cancel_removes_seat_and_opens_exact_ten_second_window(self):
@@ -246,25 +256,31 @@ class IntegratedSeatTests(unittest.TestCase):
         self.assertEqual(detector.manual_remaining_seconds(100), 9.9)
         self.assertTrue(detector.set_manual_roi((10, 10, 20, 20), 100))
 
-    def test_departure_only_uses_observed_box_return_needs_trusted_pose(self):
+    def test_confirmed_departure_uses_observed_box_return_needs_trusted_pose(self):
         detector, before = self.calibrate()
-        self.assertEqual(detector.update(None, shifted(300), 300).state, 'away')
-        missing = detector.update(None, shifted(observed=False), 400)
+        self.make_away(detector)
+        missing = detector.update(None, shifted(observed=False), 3400, toy_trigger=False)
         self.assertEqual(missing.state, 'unknown')
         self.assertEqual(missing.seat_roi, before.seat_roi)
-        self.assertEqual(detector.update(None, track(), 500).detail, 'awaiting_return_pose')
+        self.assertEqual(detector.update(None, track(), 3500, toy_trigger=False).state, 'candidate')
         rejected = pose()
         rejected.presence[11] = .69
-        self.assertEqual(detector.update(rejected, track(), 600).state, 'away')
-        self.assertEqual(detector.update(pose(), track(), 700).state, 'seated')
+        self.assertEqual(detector.update(rejected, track(), 3600, toy_trigger=False).state, 'candidate')
+        self.assertEqual(detector.update(pose(), track(), 3700, toy_trigger=False).state, 'seated')
 
     def test_iou_half_boundary_does_not_trigger_departure(self):
         detector = SeatDetector(roi=(150, 150, 450, 450))
         at_half = track((250, 150, 550, 450))
-        result = detector.update(None, at_half, 0)
+        for ms in range(0, 3001, 100):
+            result = detector.update(None, at_half, ms, toy_trigger=False)
         self.assertEqual(result.iou, .5)
         self.assertEqual(result.state, 'seated')
-        self.assertEqual(detector.update(None, track((251, 150, 551, 450)), 100).state, 'away')
+        self.assertEqual(result.no_toy_seconds, 0)
+        self.assertEqual(detector.update(None, track((251, 150, 551, 450)), 3100,
+                                         toy_trigger=False).state, 'candidate')
+        for ms in range(3200, 6101, 100):
+            result = detector.update(None, track((251, 150, 551, 450)), ms, toy_trigger=False)
+        self.assertEqual(result.state, 'away')
 
     def test_initial_cli_roi_is_direct_and_does_not_open_manual_window(self):
         detector = SeatDetector(roi=(0, 0, 100, 100))
@@ -333,8 +349,10 @@ class IntegratedBehaviorSeatTests(unittest.TestCase):
         missing = engine.update(analysis(300, target_id=None, generation=2), self.shape)
         self.assertEqual(missing.statuses['seat_leave'], 'unknown')
         self.assertEqual(missing.seat.seat_roi, before.seat.seat_roi)
-        new_target = engine.update(analysis(400, target_id=8, generation=2, dx=300), self.shape)
-        self.assertEqual(new_target.statuses['seat_leave'], 'active')
+        new_target = engine.update(analysis(400, target_id=8, generation=2, dx=300),
+                                   self.shape, toy_trigger=False)
+        self.assertEqual(new_target.statuses['seat_leave'], 'candidate')
+        self.assertEqual(new_target.seat.no_toy_seconds, 0)
         self.assertEqual(new_target.seat.seat_roi, before.seat.seat_roi)
         engine.reset()
         result = engine.update(analysis(500, target_id=8, generation=3), self.shape)

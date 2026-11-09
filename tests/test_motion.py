@@ -154,12 +154,12 @@ class WristMotionTests(unittest.TestCase):
         _, results = self.sequence(right=True)
         self.assertEqual(results[-1].wave_state, "both")
 
-    def test_vertical_waving_uses_dominant_axis(self):
+    def test_vertical_waving_is_not_horizontal_wobble(self):
         _, results = self.sequence(vertical=True)
-        self.assertTrue(results[-1].left_wave)
+        self.assertFalse(any(item.left_wave for item in results))
 
-    def test_slow_large_small_and_stationary_are_rejected(self):
-        for args in ({"hz": .7}, {"amplitude": .25}, {"amplitude": .008}, {"amplitude": 0}):
+    def test_slow_small_and_stationary_are_rejected(self):
+        for args in ({"hz": .7}, {"amplitude": .008}, {"amplitude": 0}):
             with self.subTest(args=args):
                 _, results = self.sequence(**args)
                 self.assertFalse(any(item.left_wave for item in results))
@@ -169,16 +169,16 @@ class WristMotionTests(unittest.TestCase):
             with self.subTest(scale=scale):
                 _, results = self.sequence(scale=scale, translation=True)
                 self.assertTrue(results[-1].left_wave)
-                self.assertAlmostEqual(results[-1].metrics["left_amplitude"], .14, delta=.02)
+                self.assertAlmostEqual(results[-1].metrics["left_amplitude"], .16, delta=.02)
 
     def test_variable_video_sampling_is_supported(self):
         _, results = self.sequence(jitter=True)
         self.assertTrue(results[-1].left_wave)
 
-    def test_source_sampling_too_slow_is_unknown(self):
+    def test_sampling_does_not_apply_legacy_frequency_gate(self):
         _, results = self.sequence(fps=7)
-        self.assertEqual(results[-1].left_state, "unknown")
-        self.assertEqual(results[-1].left_detail, "sampling_too_slow")
+        self.assertNotEqual(results[-1].left_detail, "sampling_too_slow")
+        self.assertIn("left_segments", results[-1].metrics)
 
     def test_missing_wrist_clears_only_affected_hand(self):
         detector, results = self.sequence(right=True)
@@ -197,12 +197,14 @@ class WristMotionTests(unittest.TestCase):
         result = detector.update(pose(), 2100)
         self.assertEqual(result.left_state, "calibrating")
 
-    def test_short_fast_burst_after_idle_not_sustained_wave(self):
+    def test_short_fast_burst_no_longer_needs_legacy_sustained_time(self):
         detector = MotionDetector()
+        active = False
         for ms in range(0, 2000, 33):
             value = 0 if ms < 1000 else .08 * math.sin(2 * math.pi * 4 * ms / 1000)
             result = detector.update(pose(left=value), ms)
-            self.assertFalse(result.left_wave)
+            active = active or result.left_wave
+        self.assertTrue(active)
 
     def test_one_way_displacement_has_no_cycles(self):
         detector = MotionDetector()
@@ -244,7 +246,8 @@ class WristMotionTests(unittest.TestCase):
 
     def test_validation_rejects_invalid_parameters(self):
         for args in ({"window_seconds": float("nan")}, {"confidence": 1.1},
-                     {"wave_min_amplitude": .3}, {"wave_min_seconds": 3},
+                     {"wave_min_amplitude": 0}, {"wave_relative_span_ratio": 1.1},
+                     {"wave_max_segment_seconds": 0}, {"wave_required_other_segments": 0},
                      {"wave_min_cycles": 0}, {"shake_min_turns": 1}):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 MotionConfig(**args)

@@ -53,13 +53,17 @@ class VerifyWindowsTests(unittest.TestCase):
         return row
 
     def write(self, frames, windows):
+        seat_frame_fields = [name for name in audit.SEAT_FRAME_FIELDS
+                             if any(name in frame for frame in frames)]
+        seat_window_fields = [name for name in audit.SEAT_VALUE_FIELDS
+                              if any(name in row for row in windows)]
         with self.frames_path.open("w", encoding="utf-8-sig", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=audit.FRAME_FIELDS)
+            writer = csv.DictWriter(stream, fieldnames=[*audit.FRAME_FIELDS, *seat_frame_fields])
             writer.writeheader()
             writer.writerows(frames)
         with self.windows_path.open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=[*audit.WINDOW_FIELDS,
-                "Partial_Window", "source_gap", "observation_segments_json"])
+                "Partial_Window", "source_gap", "observation_segments_json", *seat_window_fields])
             writer.writeheader()
             writer.writerows(windows)
 
@@ -266,6 +270,132 @@ class VerifyWindowsTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(audit.main([*args[:-1], str(outside)]), 1)
             self.assertFalse(outside.exists())
+
+    def seat_frames(self, frames):
+        empty = dict(seat_reselect_band_seconds=0, seat_reselect_history_seconds=0,
+                     seat_reselect_sample_count=0, seat_reselection_count=0,
+                     seat_last_reselection_time_seconds="", seat_last_reselection_sample_count=0,
+                     seat_last_reselection_roi="null", seat_reselection_event="",
+                     seat_departure_event="")
+        for frame in frames:
+            frame.update(empty)
+        return frames
+
+    def seat_window(self, row):
+        row.update(seat_reselect_band_seconds=0, seat_reselect_history_seconds=0,
+                   seat_reselect_sample_count=0, seat_reselection_count=0,
+                   seat_last_reselection_time_seconds="", seat_last_reselection_sample_count=0,
+                   seat_last_reselection_roi="null", seat_reselection_events_json="[]",
+                   seat_departure_events_json="[]")
+        return row
+
+    def seat_fixture(self):
+        frames = self.seat_frames(self.frames())
+        event = dict(source_time_seconds=.2, sample_count=100, new_roi=[10, 20, 110, 220])
+        fields = dict(seat_reselect_band_seconds=0, seat_reselect_history_seconds=10,
+                      seat_reselect_sample_count=100, seat_reselection_count=1,
+                      seat_last_reselection_time_seconds=.2, seat_last_reselection_sample_count=100,
+                      seat_last_reselection_roi=json.dumps(event["new_roi"]))
+        for frame in frames[2:]:
+            frame.update(fields)
+        frames[2]["seat_reselection_event"] = json.dumps(event)
+        frames[2]["seat_reselect_band_seconds"] = 5
+        row = self.seat_window(self.window())
+        row.update(fields, seat_reselection_events_json=json.dumps([event]))
+        return frames, row
+
+    def test_seat_diagnostics_recomputed_independently(self):
+        frames, row = self.seat_fixture()
+        result = self.verify(frames, [row])
+        self.assertEqual(result["status"], "passed", result)
+        self.assertTrue(result["seat_diagnostics_recomputed"])
+        self.assertTrue(set(audit.SEAT_VALUE_FIELDS) <= set(result["compared_fields"]))
+
+    def test_wrong_seat_counts_times_roi_and_events_are_detected(self):
+        cases = {
+            "seat_reselect_band_seconds": 5,
+            "seat_reselect_history_seconds": 9,
+            "seat_reselect_sample_count": 99,
+            "seat_reselection_count": 2,
+            "seat_last_reselection_time_seconds": .3,
+            "seat_last_reselection_sample_count": 99,
+            "seat_last_reselection_roi": "[0,0,1,1]",
+            "seat_reselection_events_json": "[]",
+            "seat_departure_events_json": '[{"source_time_seconds":0}]',
+        }
+        for field, wrong in cases.items():
+            frames, row = self.seat_fixture()
+            row[field] = wrong
+            with self.subTest(field=field):
+                result = self.verify(frames, [row])
+                self.assertEqual(result["status"], "failed", result)
+                self.assertTrue(any(error.get("field") == field for error in result["errors"]))
+
+    def test_departure_confirmation_time_is_not_candidate_start(self):
+        frames = self.seat_frames(self.frames(count=5, start=1.8))
+        for frame in frames[:2]:
+            frame["seat_leave"] = "candidate"
+        event = dict(source_time_seconds=2.0, condition_start_seconds=0.0, iou=.4)
+        frames[2]["seat_departure_event"] = json.dumps(event)
+        row = self.seat_window(self.window(first=1.8, last=2.2))
+        row.update(seat_leave=0, seat_leave_active_frames=3, seat_leave_valid_frames=3,
+                   seat_leave_unknown_frames=2, seat_departure_events_json=json.dumps([event]),
+                   toy_interactive_seconds=1, toy_second_counts_json=json.dumps({
+                       "1": {"trigger_frames": 2, "valid_frames": 2, "unknown_frames": 0, "interactive": 0},
+                       "2": {"trigger_frames": 3, "valid_frames": 3, "unknown_frames": 0, "interactive": 1}}))
+        result = self.verify(frames, [row])
+        self.assertEqual(result["status"], "passed", result)
+        stale = dict(event, source_time_seconds=0.0)
+        frames[2]["seat_departure_event"] = json.dumps(stale)
+        self.assertEqual(self.verify(frames, [row])["status"], "failed")
+
+    def test_legacy_frames_explicitly_do_not_verify_new_seat_columns(self):
+        row = self.seat_window(self.window())
+        row["seat_reselection_count"] = 999
+        result = self.verify(self.frames(), [row])
+        self.assertEqual(result["status"], "passed", result)
+        self.assertFalse(result["seat_diagnostics_recomputed"])
+        self.assertTrue(set(audit.SEAT_VALUE_FIELDS) <= set(result["not_recomputed"]))
+        self.assertFalse(set(audit.SEAT_VALUE_FIELDS) & set(result["compared_fields"]))
+
+    def test_legacy_window_also_marks_diagnostics_not_recomputed(self):
+        result = self.verify(self.seat_frames(self.frames()), [self.window()])
+        self.assertEqual(result["status"], "passed", result)
+        self.assertFalse(result["seat_diagnostics_recomputed"])
+
+    def test_seat_events_remain_separate_across_window_boundary(self):
+        frames = self.seat_frames(self.frames(count=2, start=4.8) + self.frames(count=3, start=5, index=2))
+        event = dict(source_time_seconds=5.0, new_roi=[10, 20, 110, 220], sample_count=100)
+        rows = [self.seat_window(self.window(count=2, first=4.8, last=4.9, primary=0)),
+                self.seat_window(self.window(count=3, first=5, last=5.2, index=2, bucket=1, primary=0))]
+        frames[2]["seat_reselection_event"] = json.dumps(event)
+        rows[1]["seat_reselection_events_json"] = json.dumps([event])
+        self.assertEqual(self.verify(frames, rows)["status"], "passed")
+        rows[0]["seat_reselection_events_json"] = json.dumps([event])
+        self.assertEqual(self.verify(frames, rows)["status"], "failed")
+
+    def test_seat_event_lists_do_not_mix_ids_or_generations(self):
+        first, first_row = self.seat_fixture()
+        second = self.seat_frames(self.frames(target=8, start=.5, index=5))
+        third = self.seat_frames(self.frames(generation=3, start=1, index=10))
+        event = dict(source_time_seconds=.7, sample_count=100, new_roi=[20, 30, 120, 230])
+        history = dict(seat_reselect_history_seconds=10, seat_reselect_sample_count=100,
+                       seat_reselection_count=2, seat_last_reselection_time_seconds=.7,
+                       seat_last_reselection_sample_count=100,
+                       seat_last_reselection_roi=json.dumps(event["new_roi"]))
+        for frame in second[2:] + third:
+            frame.update(history)
+        second[2]["seat_reselection_event"] = json.dumps(event)
+        rows = [first_row, self.seat_window(self.window(target=8, first=.5, last=.9, index=5)),
+                self.seat_window(self.window(generation=3, first=1, last=1.4, index=10))]
+        for row in rows:
+            row["selection_partial"] = True
+        rows[1].update(history, seat_reselection_events_json=json.dumps([event]))
+        rows[2].update(history)
+        result = self.verify(first + second + third, rows)
+        self.assertEqual(result["status"], "passed", result)
+        rows[2]["seat_reselection_events_json"] = json.dumps([event])
+        self.assertEqual(self.verify(first + second + third, rows)["status"], "failed")
 
 
 if __name__ == "__main__":
