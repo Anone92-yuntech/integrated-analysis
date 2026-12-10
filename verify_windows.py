@@ -42,6 +42,9 @@ SEAT_FRAME_FIELDS = (
 SEAT_VALUE_FIELDS = (
     *SEAT_FRAME_FIELDS[:7], "seat_reselection_events_json", "seat_departure_events_json",
 )
+DUAL_LOSS_FRAME_FIELDS = ("seat_dual_loss_seconds", "seat_dual_loss_active",
+                          "seat_invalidation_count", "seat_invalidation_event")
+DUAL_LOSS_VALUE_FIELDS = (*DUAL_LOSS_FRAME_FIELDS[:3], "seat_invalidation_events_json")
 KNOWN_STATES = {"active", "normal", "unknown", "calibrating", "candidate"}
 
 
@@ -106,8 +109,9 @@ def _reader(path, required):
 def _new_group():
     return {"frames": 0, "neutral": 0, "positive": 0, "missing": 0,
             "toy_seconds": defaultdict(Counter), "body_active": Counter(),
-            "body_normal": Counter(), "seat_latest": None,
-            "seat_reselections": [], "seat_departures": []}
+            "body_normal": Counter(), "head_height_confirmed": False, "seat_latest": None,
+            "seat_reselections": [], "seat_departures": [],
+            "dual_loss_latest": None, "seat_invalidations": []}
 
 
 def _seat_empty():
@@ -156,6 +160,24 @@ def _seat_frame(raw, time):
     return latest, events[0], events[1]
 
 
+def _dual_loss_frame(raw, time):
+    latest = {"seat_dual_loss_seconds": _number(raw["seat_dual_loss_seconds"], "seat_dual_loss_seconds"),
+              "seat_dual_loss_active": int(_boolean(raw["seat_dual_loss_active"], "seat_dual_loss_active")),
+              "seat_invalidation_count": _integer(raw["seat_invalidation_count"], "seat_invalidation_count")}
+    field = "seat_invalidation_event"
+    event = None if raw[field] == "" else json.loads(raw[field])
+    if event is not None:
+        if not isinstance(event, dict):
+            raise ValueError(f"{field}: expected an event object or blank")
+        event_time = event.get("source_time_seconds")
+        if (isinstance(event_time, bool) or not isinstance(event_time, (int, float))
+                or not math.isfinite(event_time)
+                or not math.isclose(event_time, time, rel_tol=0, abs_tol=1e-8)):
+            raise ValueError(f"{field}: event must belong to the invalidating source frame")
+        json.dumps(event, allow_nan=False)
+    return latest, event
+
+
 def _read_frames(path, errors):
     groups = defaultdict(_new_group)
     bucket_totals = Counter()
@@ -164,6 +186,7 @@ def _read_frames(path, errors):
     previous_index, previous_time = -1, -1.0
     stream, reader = _reader(path, FRAME_FIELDS)
     seat_available = set(SEAT_FRAME_FIELDS) <= set(reader.fieldnames)
+    dual_loss_available = set(DUAL_LOSS_FRAME_FIELDS) <= set(reader.fieldnames)
     with stream:
         for line, raw in enumerate(reader, 2):
             try:
@@ -179,11 +202,22 @@ def _read_frames(path, errors):
                     raise ValueError("emotion must be 0, 1 or 2")
                 if any(raw[name] not in KNOWN_STATES for name in BODY_NAMES):
                     raise ValueError("body status must be active/normal/unknown/calibrating/candidate")
+                if 'seat_coverage' in raw and raw['seat_coverage'] != '':
+                    coverage = _number(raw['seat_coverage'], 'seat_coverage')
+                    if not 0 <= coverage <= 1:
+                        raise ValueError('seat_coverage must lie in [0,1] or be blank')
+                if 'table_rest_head_index' in raw and raw['table_rest_head_index'] != '':
+                    head_index = _integer(raw['table_rest_head_index'], 'table_rest_head_index')
+                    if not 0 <= head_index <= 10:
+                        raise ValueError('table_rest_head_index must be 0..10 or blank')
+                if 'table_rest_partial_pose' in raw and raw['table_rest_partial_pose'] not in ('0', '1'):
+                    raise ValueError('table_rest_partial_pose must be 0 or 1')
                 if index <= previous_index:
                     raise ValueError("frame_index is duplicated or not strictly increasing")
                 if time <= previous_time:
                     raise ValueError("time_seconds is duplicated or not strictly increasing")
                 seat = _seat_frame(raw, time) if seat_available else None
+                dual_loss = _dual_loss_frame(raw, time) if dual_loss_available else None
             except (ValueError, TypeError, json.JSONDecodeError) as exc:
                 errors.add(str(exc), file="frames", line=line)
                 continue
@@ -196,6 +230,10 @@ def _read_frames(path, errors):
                 group.update(first_time=time, first_index=index)
             group.update(last_time=time, last_index=index)
             group["frames"] += 1
+            if dual_loss is not None:
+                group["dual_loss_latest"], invalidation = dual_loss
+                if invalidation is not None:
+                    group["seat_invalidations"].append(invalidation)
             if seat is not None:
                 latest, reselection, departure = seat if target is not None else (_seat_empty(), None, None)
                 group["seat_latest"] = latest
@@ -224,7 +262,10 @@ def _read_frames(path, errors):
                     group["body_active"][name] += 1
                 elif raw[name] == "normal":
                     group["body_normal"][name] += 1
-    return groups, bucket_totals, parsed_count, discarded_unselected, seat_available
+            if raw["table_rest"] == "active" and raw.get("table_rest_detail") in (
+                    "head_below_baseline_confirmed", "head_near_toy_board_confirmed"):
+                group["head_height_confirmed"] = True
+    return groups, bucket_totals, parsed_count, discarded_unselected, seat_available, dual_loss_available
 
 
 def _expected(group, target, total):
@@ -265,7 +306,8 @@ def _expected(group, target, total):
     for name in BODY_NAMES:
         active = group["body_active"][name]
         valid = active + group["body_normal"][name]
-        result.update({name: int(active >= 5), name + "_active_frames": active,
+        minimum = 1 if name == "table_rest" and group["head_height_confirmed"] else 5
+        result.update({name: int(active >= minimum), name + "_active_frames": active,
                        name + "_valid_frames": valid, name + "_unknown_frames": count - valid})
     return result
 
@@ -289,6 +331,8 @@ def _read_value(raw, field):
 
 
 def _read_seat_value(raw, field):
+    if field == "seat_dual_loss_active":
+        return int(_boolean(raw[field], field))
     if field == "seat_last_reselection_roi":
         return _roi_json(raw[field], field)
     if field.endswith("_events_json"):
@@ -320,7 +364,7 @@ def verify_windows(frames_csv, windows_csv):
         },
     }
     try:
-        groups, totals, frame_count, discarded, seat_available = _read_frames(frames_csv, errors)
+        groups, totals, frame_count, discarded, seat_available, dual_loss_available = _read_frames(frames_csv, errors)
         report.update(checked_frame_rows=frame_count, expected_window_rows=len(groups),
                       unselected_evidence_discarded_frames=discarded)
         seen = set()
@@ -334,6 +378,15 @@ def verify_windows(frames_csv, windows_csv):
             reason = ("legacy frame CSV lacks complete seat diagnostic inputs" if not seat_available
                       else "legacy window CSV lacks complete seat diagnostic outputs")
             report["not_recomputed"].update(dict.fromkeys(SEAT_VALUE_FIELDS, reason))
+        dual_loss_recomputed = (dual_loss_available
+                                and set(DUAL_LOSS_VALUE_FIELDS) <= set(reader.fieldnames))
+        report["dual_loss_diagnostics_recomputed"] = dual_loss_recomputed
+        if dual_loss_recomputed:
+            report["compared_fields"].extend(DUAL_LOSS_VALUE_FIELDS)
+        else:
+            reason = ("legacy frame CSV lacks complete dual-loss diagnostic inputs" if not dual_loss_available
+                      else "legacy window CSV lacks complete dual-loss diagnostic outputs")
+            report["not_recomputed"].update(dict.fromkeys(DUAL_LOSS_VALUE_FIELDS, reason))
         with stream:
             for line, raw in enumerate(reader, 2):
                 report["checked_window_rows"] += 1
@@ -361,9 +414,12 @@ def verify_windows(frames_csv, windows_csv):
                         expected.update(groups[key]["seat_latest"])
                         expected["seat_reselection_events_json"] = groups[key]["seat_reselections"]
                         expected["seat_departure_events_json"] = groups[key]["seat_departures"]
+                    if dual_loss_recomputed:
+                        expected.update(groups[key]["dual_loss_latest"])
+                        expected["seat_invalidation_events_json"] = groups[key]["seat_invalidations"]
                     for field, expected_value in expected.items():
                         try:
-                            actual = (_read_seat_value(raw, field) if field in SEAT_VALUE_FIELDS
+                            actual = (_read_seat_value(raw, field) if field in (*SEAT_VALUE_FIELDS, *DUAL_LOSS_VALUE_FIELDS)
                                       else _read_value(raw, field))
                             matches = (math.isclose(actual, expected_value, rel_tol=1e-9, abs_tol=1e-8)
                                        if isinstance(expected_value, float) else actual == expected_value)

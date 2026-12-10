@@ -208,7 +208,7 @@ class SeatUpdateHistoryTests(unittest.TestCase):
         seat = frozen()
         self.assertEqual(feed(seat, 0, 2000, dx=400).state, 'away')
         blocked = feed(seat, 2100, 13000, dx=120)
-        self.assertEqual(blocked.state, 'candidate')
+        self.assertEqual(blocked.state, 'seated')
         self.assertTrue(blocked.return_required)
         self.assertEqual(blocked.reselect_band_seconds, 0)
         self.assertEqual(blocked.reselection_count, 0)
@@ -293,9 +293,9 @@ class SeatUpdateHistoryTests(unittest.TestCase):
         self.assertEqual(later.iou, 1)
 
     def test_replacement_recomputes_iou_and_clears_old_candidate_clock(self):
-        # Custom low-IoU threshold overlaps the band. A long departure wait
+        # Custom low-coverage threshold overlaps the IoU band. A long wait
         # permits reference replacement while still only a candidate.
-        seat = frozen(iou_threshold=.65, departure_seconds=20)
+        seat = frozen(coverage_threshold=.8, departure_seconds=20)
         before = feed(seat, 0, 9900)
         self.assertEqual(before.state, 'candidate')
         done = seat.update(None, observation(), 10000)

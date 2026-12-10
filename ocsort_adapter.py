@@ -9,17 +9,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import ceil, isfinite
+from threading import Lock
 from typing import Sequence
 
 import numpy as np
 
 from target_selection import TrackObservation
-from vendor.ocsort.trackers.ocsort_tracker.ocsort import OCSort
+from vendor.ocsort.trackers.ocsort_tracker.ocsort import KalmanBoxTracker, OCSort
 
 
 OCSORT_REPOSITORY = "https://github.com/noahcao/OC_SORT"
 OCSORT_COMMIT = "8462e7e729a93ccd3bd995c0a79a890336cb3a0b"
 OCSORT_VERSION = f"official OC-SORT {OCSORT_COMMIT}"
+_ID_COUNTER_LOCK = Lock()
 
 
 @dataclass
@@ -39,8 +41,8 @@ class OCSortTracker:
     person observations. Confirmation for selection is handled independently
     with ``observed_count`` and elapsed source-video time.
 
-    A separate instance is created for each video. Upstream OC-SORT uses a
-    class-wide ID counter; instances should not process videos concurrently.
+    Each video keeps its own ID sequence. The adapter serializes access to
+    the upstream class-wide ID counter while calling OC-SORT.
     """
 
     def __init__(
@@ -70,16 +72,22 @@ class OCSortTracker:
 
     def reset(self) -> None:
         """Clear tracklets, per-ID evidence, and timestamp history."""
-        self.tracker = OCSort(
-            det_thresh=self.det_threshold,
-            max_age=max(0, ceil(self.max_age_seconds * self.fps)),
-            min_hits=self.min_hits,
-            iou_threshold=self.iou_threshold,
-            delta_t=3,
-            asso_func="iou",
-            inertia=0.2,
-            use_byte=False,
-        )
+        with _ID_COUNTER_LOCK:
+            saved_counter = KalmanBoxTracker.count
+            try:
+                self.tracker = OCSort(
+                    det_thresh=self.det_threshold,
+                    max_age=max(0, ceil(self.max_age_seconds * self.fps)),
+                    min_hits=self.min_hits,
+                    iou_threshold=self.iou_threshold,
+                    delta_t=3,
+                    asso_func="iou",
+                    inertia=0.2,
+                    use_byte=False,
+                )
+                self._next_id = KalmanBoxTracker.count
+            finally:
+                KalmanBoxTracker.count = saved_counter
         self._history: dict[int, _ObservationHistory] = {}
         self._last_timestamp_ms: int | None = None
 
@@ -138,7 +146,14 @@ class OCSortTracker:
 
         # Equal source/inference sizes make upstream's scale exactly 1.
         # This call MUST also occur on black/no-person frames.
-        self.tracker.update(values, (height, width), (height, width))
+        with _ID_COUNTER_LOCK:
+            saved_counter = KalmanBoxTracker.count
+            KalmanBoxTracker.count = self._next_id
+            try:
+                self.tracker.update(values, (height, width), (height, width))
+            finally:
+                self._next_id = KalmanBoxTracker.count
+                KalmanBoxTracker.count = saved_counter
         self._last_timestamp_ms = timestamp
 
         result: list[TrackObservation] = []

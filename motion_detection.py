@@ -1,10 +1,12 @@
 """Source-time motion rules for the selected person's head and wrists.
 
 These rules describe visible movement, not emotions or age.  Geometry is in
-original video pixels.  Wrist positions are relative to the shoulder midpoint
+analysis-frame pixels.  Wrist positions are relative to the shoulder midpoint
 and divided by a fixed reference shoulder width.  Head turning is a 2-D proxy:
-the nose's signed projection onto a fixed eye/ear pair, relative to a short
-initial neutral reference.  A rigid translation of the head is not a turn.
+the nose's signed projection along the current eye/ear axis divided by its
+fixed initial distance, relative to a short initial neutral reference. A rigid
+translation of the head is not a turn. Completed scales and neutral reference
+survive observation/selection resets within a single-subject video.
 
 ``shake_min_turns=4`` means four alternating arrivals at left/right extremes
 inside two seconds (L,R,L,R or R,L,R,L).  The first extreme counts as one.
@@ -118,22 +120,24 @@ class MotionDetector:
         self.config = config or MotionConfig()
         self.reset()
 
-    def reset(self) -> None:
-        """Call when changing the selected person, video, or initialization."""
+    def reset(self, *, preserve_reference: bool = False) -> None:
+        """Clear event evidence; retain completed references within one video."""
         self._last_timestamp: int | None = None
-        self._scale: float | None = None
-        self._external_scale = False
-        self._reset_head()
+        if not preserve_reference:
+            self._scale: float | None = None
+        self._reset_head(preserve_reference=preserve_reference)
         self._hands: dict[str, deque] = {"left": deque(), "right": deque()}
 
     @property
     def scale(self) -> float | None:
         return self._scale
 
-    def _reset_head(self) -> None:
-        self._face_pair: tuple[int, int] | None = None
+    def _reset_head(self, *, preserve_reference: bool = True) -> None:
+        if not preserve_reference or getattr(self, '_neutral', None) is None:
+            self._face_pair: tuple[int, int] | None = None
+            self._face_width: float | None = None
+            self._neutral: float | None = None
         self._head_calibration: list[tuple[float, float]] = []
-        self._neutral: float | None = None
         self._head_last: tuple[float, float] | None = None
         self._head_side = 0
         self._turns: deque[tuple[float, int]] = deque()
@@ -179,18 +183,15 @@ class MotionDetector:
             width = float(np.linalg.norm(shoulders[0] - shoulders[1]))
             if width > 1:
                 shoulder_center = (shoulders[0] + shoulders[1]) / 2
-                if self._scale is None:
-                    self._scale = width
         try:
             supplied_scale = float(scale) if scale is not None else float("nan")
         except (TypeError, ValueError):
             supplied_scale = float("nan")
-        if math.isfinite(supplied_scale) and supplied_scale > 1 and not self._external_scale:
-            if self._scale is not None and not math.isclose(self._scale, supplied_scale, rel_tol=0.01):
-                for history in self._hands.values():
-                    history.clear()
-            self._scale = supplied_scale
-            self._external_scale = True
+        if self._scale is None:
+            if math.isfinite(supplied_scale) and supplied_scale > 1:
+                self._scale = supplied_scale
+            elif shoulder_center is not None:
+                self._scale = width
         result = MotionResult(metrics={"reference_shoulder_width_px": self._scale})
         result.head_state, result.head_detail, result.turn_count, head_metrics = self._head(pose, t, bbox)
         result.metrics.update(head_metrics)
@@ -223,7 +224,12 @@ class MotionDetector:
         if width < 2 or (self._scale and not 0.04 * self._scale <= width <= 1.3 * self._scale):
             self._reset_head()
             return "unknown", "head_geometry_invalid", 0, {}
-        ratio = float(np.dot(nose - (pair_points[0] + pair_points[1]) / 2, axis) / (width * width))
+        if self._face_width is None:
+            self._face_width = width
+        # Only the current axis direction/center move. The distance used as
+        # the threshold scale is measured once, never shortened by turning.
+        ratio = float(np.dot(nose - (pair_points[0] + pair_points[1]) / 2, axis)
+                      / (width * self._face_width))
         if abs(ratio) > 1.5:
             self._reset_head()
             return "unknown", "head_geometry_invalid", 0, {}
@@ -233,7 +239,9 @@ class MotionDetector:
                 self._reset_head()
                 return "unknown", "head_position_jump", 0, {}
         self._head_last = (t, ratio)
-        metrics = {"head_turn_ratio": ratio, "face_pair": "ears" if self._face_pair == (7, 8) else "eyes"}
+        metrics = {"head_turn_ratio": ratio,
+                   "reference_face_width_px": self._face_width,
+                   "face_pair": "ears" if self._face_pair == (7, 8) else "eyes"}
         if self._neutral is None:
             self._head_calibration.append((t, ratio))
             if t - self._head_calibration[0][0] + 1e-9 < self.config.head_calibration_seconds:

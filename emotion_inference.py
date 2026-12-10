@@ -110,9 +110,9 @@ class DanEmotionPredictor:
             if not (target_box[0] <= center[0] <= target_box[2]
                     and target_box[1] <= center[1] <= target_box[3]):
                 return None, "face_outside_selected_target"
-            # The face must agree with Holistic's own visible nose when one is
-            # available. The analyzer already verifies its shoulders against
-            # the independently validated selected-person Tasks pose.
+            # The face must agree with the current visible nose. In shared
+            # mode this is the exact accepted Tasks pose that drives the ROIs;
+            # legacy mode additionally verifies its own inferred shoulders.
             pose = getattr(result, "pose_landmarks", None)
             if pose is not None and len(pose.landmark):
                 nose = pose.landmark[0]

@@ -207,6 +207,55 @@ class IntegratedAppTests(unittest.TestCase):
     def read_metadata(self):
         return json.loads(next((self.root/'logs').glob('*_metadata.json')).read_text(encoding='utf-8'))
 
+    def test_frame_csv_keeps_coverage_separate_from_iou(self):
+        scenario = self.scenario()
+        scenario.behavior.update.side_effect = lambda *args, **kwargs: NS(
+            statuses=dict.fromkeys(app.BODY_FIELDS, 'normal'),
+            seat=SeatResult('seated', 'observed_box_inside_seat', iou=.25, coverage=.5))
+        self.assertTrue(scenario.run())
+        with next((self.root/'logs').glob('*_frames.csv')).open(encoding='utf-8-sig', newline='') as stream:
+            row = list(csv.DictReader(stream))[1]
+        self.assertEqual(float(row['seat_coverage']), .5)
+        self.assertEqual(float(row['seat_iou']), .25)
+        metadata = self.read_metadata()
+        self.assertEqual(metadata['schema_version'], 6)
+        self.assertEqual(metadata['execution']['landmark_backend'], 'shared_pose')
+        self.assertEqual(metadata['seat']['coverage_threshold'], .5)
+        self.assertIn('intersection(person box, seat ROI) / seat ROI area', metadata['seat_rule'])
+
+    def test_4k_input_is_resized_before_every_analysis_stage_and_recorded(self):
+        scenario = self.scenario()
+        scenario.capture.frames = [np.zeros((2160,3840,3),dtype=np.uint8)]*3
+        self.assertTrue(scenario.run())
+        for call in scenario.analyzer.process.call_args_list:
+            self.assertEqual(call.args[0].shape,(1080,1920,3))
+        for call in scenario.emotion.process.call_args_list:
+            self.assertEqual(call.args[0].shape,(1080,1920,3))
+        for call in scenario.behavior.update.call_args_list:
+            self.assertEqual(call.args[1],(1080,1920,3))
+        metadata=self.read_metadata()
+        self.assertEqual(metadata['input_geometry']['source_size'],[3840,2160])
+        self.assertEqual(metadata['input_geometry']['processing_size'],[1920,1080])
+        self.assertEqual(metadata['input_geometry']['source_to_processing_scale'],[.5,.5])
+        self.assertEqual(metadata['source_fps'],30)
+        self.assertEqual(metadata['frames'],3)
+
+    def test_partial_posture_diagnostics_are_exported_per_frame(self):
+        scenario=self.scenario()
+        process=scenario.analyzer._process
+        def analyze(*args):
+            result=process(*args)
+            result.tracking.posture=NS(detail='holding_posture',head_landmark_index=7)
+            result.tracking.posture_partial_pose=True
+            return result
+        scenario.analyzer.process.side_effect=analyze
+        self.assertTrue(scenario.run())
+        with next((self.root/'logs').glob('*_frames.csv')).open(encoding='utf-8-sig',newline='') as stream:
+            row=list(csv.DictReader(stream))[1]
+        self.assertEqual(row['table_rest_detail'],'holding_posture')
+        self.assertEqual(row['table_rest_head_index'],'7')
+        self.assertEqual(row['table_rest_partial_pose'],'1')
+
     def test_headless_counts_fresh_frames_and_source_identity_once(self):
         scenario = self.scenario()
         self.assertTrue(scenario.run())
@@ -221,7 +270,7 @@ class IntegratedAppTests(unittest.TestCase):
         self.assertEqual(metadata['counts']['emotion_0'], 3)
         self.assertEqual(metadata['end_reason'], 'max_frames')
         self.assertEqual(metadata['toy_model_names'], {'0': 'toy'})
-        self.assertIn('2 continuous', metadata['seat_rule'])
+        self.assertIn('1 continuous', metadata['seat_rule'])
         self.assertIn('<=0.2', metadata['seat_rule'])
         with next((self.root/'logs').glob('*_frames.csv')).open(encoding='utf-8-sig', newline='') as stream:
             rows = list(csv.DictReader(stream))
@@ -249,7 +298,7 @@ class IntegratedAppTests(unittest.TestCase):
         self.assertEqual([row['toy_trigger'] for row in rows], ['1', '0', ''])
         self.assertEqual([row['seat_no_toy_seconds'] for row in rows], ['0.0'] * 3)
         metadata = self.read_metadata()
-        self.assertEqual(metadata['seat']['departure_seconds'], 2)
+        self.assertEqual(metadata['seat']['departure_seconds'], 1)
         self.assertIn('toy/pose cues do not gate departure', metadata['seat_rule'])
 
     def test_seat_no_toy_setting_can_be_overridden_by_cli(self):
@@ -281,6 +330,14 @@ class IntegratedAppTests(unittest.TestCase):
         self.assertEqual(config.wave_min_amplitude, .08)
         self.assertEqual(config.wave_max_segment_seconds, .22)
         self.assertEqual(config.wave_horizontal_vertical_ratio, 2)
+
+    def test_seat_tracking_loss_setting_and_override(self):
+        self.assertEqual(app.build_parser().parse_args([]).seat_tracking_loss_seconds, 1.5)
+        settings = self.root / 'tracking_loss_settings.json'
+        settings.write_text(json.dumps({'seat_tracking_loss_seconds': 2}), encoding='utf-8')
+        self.assertEqual(app.parse_args(['--settings', str(settings)]).seat_tracking_loss_seconds, 2)
+        args = app.parse_args(['--settings', str(settings), '--seat-tracking-loss-seconds', '1.5'])
+        self.assertEqual(args.seat_tracking_loss_seconds, 1.5)
 
     def test_confirmed_departure_event_is_in_default_csv_and_metadata(self):
         scenario = self.scenario(frame_log=False)
@@ -374,8 +431,8 @@ class IntegratedAppTests(unittest.TestCase):
         loggers = []
 
         class FailingFinish(WindowLog):
-            def __init__(self, stream):
-                super().__init__(stream)
+            def __init__(self, stream, **options):
+                super().__init__(stream, **options)
                 loggers.append(self)
 
             def finish(self, **options):

@@ -53,9 +53,11 @@ class VerifyWindowsTests(unittest.TestCase):
         return row
 
     def write(self, frames, windows):
-        seat_frame_fields = [name for name in audit.SEAT_FRAME_FIELDS
+        seat_frame_fields = [name for name in (*audit.SEAT_FRAME_FIELDS, *audit.DUAL_LOSS_FRAME_FIELDS)
                              if any(name in frame for frame in frames)]
-        seat_window_fields = [name for name in audit.SEAT_VALUE_FIELDS
+        if any("table_rest_detail" in frame for frame in frames):
+            seat_frame_fields.append("table_rest_detail")
+        seat_window_fields = [name for name in (*audit.SEAT_VALUE_FIELDS, *audit.DUAL_LOSS_VALUE_FIELDS)
                               if any(name in row for row in windows)]
         with self.frames_path.open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=[*audit.FRAME_FIELDS, *seat_frame_fields])
@@ -80,6 +82,45 @@ class VerifyWindowsTests(unittest.TestCase):
         self.assertEqual(result["checked_frame_rows"], 5)
         self.assertEqual(result["checked_window_rows"], 1)
         self.assertEqual(before, (self.frames_path.read_bytes(), self.windows_path.read_bytes()))
+
+    def test_single_height_confirmed_frame_marks_only_table_rest(self):
+        frames = self.frames(count=1, start=5)
+        window = self.window(count=1, first=5, last=5, bucket=1, primary=0)
+        window['table_rest'] = 1
+        for detail in ('head_below_baseline_confirmed', 'head_near_toy_board_confirmed'):
+            frames[0]['table_rest_detail'] = detail
+            self.assertEqual(self.verify(frames, [window])['status'], 'passed')
+        frames[0]['table_rest_detail'] = 'suspected_table_rest'
+        self.assertEqual(self.verify(frames, [window])['status'], 'failed')
+
+    def test_optional_coverage_column_accepts_valid_or_missing_and_rejects_out_of_range(self):
+        for value, status in (('', 'passed'), ('0', 'passed'), ('.5', 'passed'), ('1', 'passed'),
+                              ('1.1', 'failed'), ('-0.1', 'failed'), ('nan', 'failed')):
+            with self.subTest(value=value):
+                self.write(self.frames(), [self.window()])
+                with self.frames_path.open(encoding='utf-8-sig', newline='') as stream:
+                    rows = list(csv.DictReader(stream))
+                for row in rows:
+                    row['seat_coverage'] = value
+                with self.frames_path.open('w', encoding='utf-8-sig', newline='') as stream:
+                    writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+                    writer.writeheader()
+                    writer.writerows(rows)
+                self.assertEqual(audit.verify_windows(self.frames_path, self.windows_path)['status'], status)
+
+    def test_optional_partial_posture_diagnostics_are_validated(self):
+        for head,partial,status in (('', '0','passed'),('0','1','passed'),('10','1','passed'),
+                                    ('11','1','failed'),('-1','0','failed'),('7','True','failed')):
+            with self.subTest(head=head,partial=partial):
+                self.write(self.frames(),[self.window()])
+                with self.frames_path.open(encoding='utf-8-sig',newline='') as stream:
+                    rows=list(csv.DictReader(stream))
+                for row in rows:
+                    row.update(table_rest_head_index=head,table_rest_partial_pose=partial)
+                with self.frames_path.open('w',encoding='utf-8-sig',newline='') as stream:
+                    writer=csv.DictWriter(stream,fieldnames=list(rows[0]))
+                    writer.writeheader();writer.writerows(rows)
+                self.assertEqual(audit.verify_windows(self.frames_path,self.windows_path)['status'],status)
 
     def test_nine_frames_one_second_cannot_make_toy_interaction(self):
         frames = self.frames(count=9)
@@ -396,6 +437,118 @@ class VerifyWindowsTests(unittest.TestCase):
         self.assertEqual(result["status"], "passed", result)
         rows[2]["seat_reselection_events_json"] = json.dumps([event])
         self.assertEqual(self.verify(first + second + third, rows)["status"], "failed")
+
+    def loss_frames(self, frames):
+        for frame in frames:
+            frame.update(seat_dual_loss_seconds=0, seat_dual_loss_active=0,
+                         seat_invalidation_count=0, seat_invalidation_event="")
+        return frames
+
+    def loss_window(self, row):
+        row.update(seat_dual_loss_seconds=0, seat_dual_loss_active=0,
+                   seat_invalidation_count=0, seat_invalidation_events_json="[]")
+        return row
+
+    def loss_fixture(self):
+        frames, row = self.seat_fixture()
+        self.loss_frames(frames)
+        self.loss_window(row)
+        event = dict(source_time_seconds=.2, previous_roi=[1, 2, 3, 4],
+                     reason="tracking_and_pose_lost")
+        for frame in frames[2:]:
+            frame.update(seat_dual_loss_seconds=1.6, seat_dual_loss_active=1,
+                         seat_invalidation_count=1)
+        frames[2]["seat_invalidation_event"] = json.dumps(event)
+        row.update(seat_dual_loss_seconds=1.6, seat_dual_loss_active=1,
+                   seat_invalidation_count=1, seat_invalidation_events_json=json.dumps([event]))
+        return frames, row
+
+    def test_dual_loss_diagnostics_recomputed_alongside_previous_seat_fields(self):
+        frames, row = self.loss_fixture()
+        result = self.verify(frames, [row])
+        self.assertEqual(result["status"], "passed", result)
+        self.assertTrue(result["seat_diagnostics_recomputed"])
+        self.assertTrue(result["dual_loss_diagnostics_recomputed"])
+        self.assertTrue(set(audit.DUAL_LOSS_VALUE_FIELDS) <= set(result["compared_fields"]))
+
+    def test_november9_inputs_still_verify_old_fields_and_skip_only_new_fields(self):
+        frames, row = self.seat_fixture()
+        result = self.verify(frames, [row])
+        self.assertEqual(result["status"], "passed", result)
+        self.assertTrue(result["seat_diagnostics_recomputed"])
+        self.assertFalse(result["dual_loss_diagnostics_recomputed"])
+        self.assertTrue(set(audit.DUAL_LOSS_VALUE_FIELDS) <= set(result["not_recomputed"]))
+        self.assertFalse(set(audit.SEAT_VALUE_FIELDS) & set(result["not_recomputed"]))
+        row["seat_reselection_count"] = 999
+        self.assertEqual(self.verify(frames, [row])["status"], "failed")
+
+    def test_dual_loss_can_be_verified_without_previous_seat_frame_columns(self):
+        frames = self.loss_frames(self.frames())
+        row = self.loss_window(self.window())
+        result = self.verify(frames, [row])
+        self.assertEqual(result["status"], "passed", result)
+        self.assertFalse(result["seat_diagnostics_recomputed"])
+        self.assertTrue(result["dual_loss_diagnostics_recomputed"])
+
+    def test_corrupt_dual_loss_snapshot_and_event_fields_are_detected(self):
+        cases = {"seat_dual_loss_seconds": 1.5, "seat_dual_loss_active": 0,
+                 "seat_invalidation_count": 2, "seat_invalidation_events_json": "[]"}
+        for field, wrong in cases.items():
+            frames, row = self.loss_fixture()
+            row[field] = wrong
+            with self.subTest(field=field):
+                result = self.verify(frames, [row])
+                self.assertEqual(result["status"], "failed", result)
+                self.assertTrue(any(error.get("field") == field for error in result["errors"]))
+
+    def test_stale_or_nonfinite_invalidation_events_are_rejected(self):
+        for event in (dict(source_time_seconds=0),
+                      dict(source_time_seconds=.2, duration_seconds=float("nan"))):
+            frames, row = self.loss_fixture()
+            frames[2]["seat_invalidation_event"] = json.dumps(event)
+            with self.subTest(event=event):
+                self.assertEqual(self.verify(frames, [row])["status"], "failed")
+
+    def test_unselected_loss_event_is_kept_but_target_specific_events_are_ignored(self):
+        frames = self.loss_frames(self.seat_frames(self.frames(target=None, start=1.4)))
+        event = dict(source_time_seconds=1.6, loss_start_seconds=0,
+                     previous_roi=[1, 2, 3, 4], duration_seconds=1.6)
+        for i, frame in enumerate(frames):
+            frame.update(toy_trigger="", emotion=2,
+                         **dict.fromkeys(audit.BODY_NAMES, "unknown"),
+                         seat_dual_loss_seconds=1.4+i/10, seat_dual_loss_active=1,
+                         seat_invalidation_count=int(i >= 2))
+        frames[2]["seat_invalidation_event"] = json.dumps(event)
+        frames[2]["seat_reselection_event"] = json.dumps(dict(source_time_seconds=1.6))
+        row = self.loss_window(self.seat_window(self.window(target=None, first=1.4, last=1.8)))
+        row.update(emotion=2, emotion_positive_frames=0, emotion_missing_frames=5,
+                   emotion_valid_frames=0, emotion_valid_ratio=0,
+                   toy_trigger_frames=0, toy_valid_frames=0, toy_unknown_frames=5,
+                   toy_interactive_seconds=0, selection_partial=True, unselected=True,
+                   toy_second_counts_json=json.dumps({"1": {"trigger_frames": 0,
+                       "valid_frames": 0, "unknown_frames": 5, "interactive": 0}}),
+                   seat_dual_loss_seconds=1.8, seat_dual_loss_active=1,
+                   seat_invalidation_count=1, seat_invalidation_events_json=json.dumps([event]))
+        for name in audit.BODY_NAMES:
+            row.update({name: 0, name+"_active_frames": 0, name+"_valid_frames": 0,
+                        name+"_unknown_frames": 5})
+        result = self.verify(frames, [row])
+        self.assertEqual(result["status"], "passed", result)
+        self.assertTrue(result["dual_loss_diagnostics_recomputed"])
+
+    def test_invalidation_events_are_separate_across_generation_and_window(self):
+        frames = self.loss_frames(self.frames(count=2, start=4.8)
+                                  + self.frames(count=3, start=5, index=2, generation=3))
+        event = dict(source_time_seconds=5, previous_roi=[1, 2, 3, 4])
+        frames[2]["seat_invalidation_event"] = json.dumps(event)
+        rows = [self.loss_window(self.window(count=2, first=4.8, last=4.9, primary=0)),
+                self.loss_window(self.window(count=3, generation=3, first=5,
+                                             last=5.2, index=2, bucket=1, primary=0))]
+        rows[1]["seat_invalidation_events_json"] = json.dumps([event])
+        result = self.verify(frames, rows)
+        self.assertEqual(result["status"], "passed", result)
+        rows[0]["seat_invalidation_events_json"] = json.dumps([event])
+        self.assertEqual(self.verify(frames, rows)["status"], "failed")
 
 
 if __name__ == "__main__":

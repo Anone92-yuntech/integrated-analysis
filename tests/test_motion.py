@@ -68,26 +68,26 @@ class HeadMotionTests(unittest.TestCase):
         self.assertFalse(result.head_shake)
         self.assertEqual(result.turn_count, 0)
 
-    def test_low_confidence_clears_events_and_reference(self):
+    def test_low_confidence_clears_events_but_keeps_reference(self):
         self.detector.update(pose(nose=.2), 600)
         result = self.detector.update(pose(face_conf=.2), 700)
         self.assertEqual(result.head_state, "unknown")
         result = self.detector.update(pose(nose=-.2), 800)
-        self.assertEqual(result.head_state, "calibrating")
-        self.assertEqual(result.turn_count, 0)
+        self.assertEqual(result.head_state, "normal")
+        self.assertEqual(result.turn_count, 1)
 
     def test_duplicate_and_backwards_timestamp_rejected(self):
         for ms in (500, 499):
             with self.assertRaises(ValueError):
                 self.detector.update(pose(), ms)
 
-    def test_gap_clears_calibration_and_events(self):
+    def test_gap_clears_events_but_keeps_completed_calibration(self):
         self.detector.update(pose(nose=.2), 600)
         result = self.detector.update(pose(nose=-.2), 1000)
-        self.assertEqual(result.head_state, "calibrating")
-        self.assertEqual(result.turn_count, 0)
+        self.assertEqual(result.head_state, "normal")
+        self.assertEqual(result.turn_count, 1)
 
-    def test_face_pair_fixed_until_confidence_loss(self):
+    def test_face_pair_fixed_across_confidence_loss(self):
         result = self.detector.update(pose(nose=.2), 600)
         self.assertEqual(result.metrics["face_pair"], "ears")
         item = pose()
@@ -95,8 +95,11 @@ class HeadMotionTests(unittest.TestCase):
         result = self.detector.update(item, 700)
         self.assertEqual(result.head_state, "unknown")
         result = self.detector.update(item, 800)
-        self.assertEqual(result.metrics["face_pair"], "eyes")
-        self.assertEqual(result.head_state, "calibrating")
+        self.assertEqual(result.head_state, "unknown")
+        result = self.detector.update(pose(), 900)
+        self.assertEqual(result.metrics["face_pair"], "ears")
+        self.assertEqual(result.metrics["reference_face_width_px"], 60)
+        self.assertEqual(result.head_state, "normal")
 
     def test_noise_and_unstable_neutral_cannot_shake(self):
         detector = MotionDetector()
@@ -234,9 +237,9 @@ class WristMotionTests(unittest.TestCase):
         detector.update(pose(scale=200), 50)
         self.assertEqual(detector.scale, 100)
         detector.update(pose(scale=200), 100, scale=150)
-        self.assertEqual(detector.scale, 150)
+        self.assertEqual(detector.scale, 100)
         detector.update(pose(scale=200), 150, scale=180)
-        self.assertEqual(detector.scale, 150)
+        self.assertEqual(detector.scale, 100)
 
     def test_box_rejects_implausible_person_coordinates(self):
         detector = MotionDetector()

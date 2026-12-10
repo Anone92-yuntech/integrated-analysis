@@ -1,7 +1,8 @@
 """Original-image geometry and conservative shoulder-based target selection.
 
 This module deliberately has no detector, MediaPipe, or OpenCV dependency.  All
-positions and shoulder widths are measured in original video pixels.  A target
+positions and shoulder widths use uncropped analysis-frame pixels (the input
+working resolution); reader metadata maps them to native file pixels. A target
 is selected once and never reassigned implicitly, including when it disappears.
 """
 
@@ -28,7 +29,7 @@ class TrackObservation:
 
 @dataclass
 class MappedPose:
-    points: np.ndarray  # (N, 2), original video pixels
+    points: np.ndarray  # (N, 2), uncropped analysis-frame pixels
     visibility: np.ndarray
     presence: np.ndarray
 
@@ -91,7 +92,7 @@ def _landmark_value(landmark: Any, name: str, index: int) -> float:
 def map_pose_to_original(
     landmarks: Iterable[Any], crop_rect: tuple[int, int, int, int]
 ) -> MappedPose:
-    """Map MediaPipe-style landmarks (or x,y,visibility,presence rows).
+    """Map landmarks back into the uncropped analysis frame's coordinates.
 
     Missing confidence values become NaN, so they cannot silently pass a
     confidence check.  MediaPipe Tasks landmark objects supply both values.

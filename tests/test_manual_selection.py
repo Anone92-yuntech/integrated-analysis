@@ -215,7 +215,7 @@ class ManualIdIntegrationTests(unittest.TestCase):
         self.assertEqual(second.detail, 'manual_id')
         self.assertEqual(len(self.pose_factory.video_instances()), 2)
 
-    def test_manual_switch_closes_pose_and_clears_old_posture_baseline(self):
+    def test_manual_switch_closes_pose_and_preserves_video_posture_baseline(self):
         first = self.lock()
         for _ in range(25):
             first = self.step()
@@ -225,8 +225,8 @@ class ManualIdIntegrationTests(unittest.TestCase):
         adult = self.adult_id(first.tracks)
         self.pipeline.select_target(adult)
         self.assertTrue(old_video.closed)
-        self.assertIsNot(self.pipeline.posture_detector, old_detector)
-        self.assertFalse(self.pipeline.posture_detector.baseline_ready)
+        self.assertIs(self.pipeline.posture_detector, old_detector)
+        self.assertTrue(self.pipeline.posture_detector.baseline_ready)
         self.assertIsNone(self.pipeline.last_anchor)
         self.assertEqual(self.step().target_id, adult)
 

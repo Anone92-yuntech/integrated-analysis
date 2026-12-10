@@ -1,0 +1,5 @@
+__pycache__/
+results/
+admin_settings.json
+verification/
+*.log

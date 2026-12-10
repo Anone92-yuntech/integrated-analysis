@@ -8,3 +8,7 @@
 - **Local research components**: the integrated tracking, motion, posture, and toy rules derive from the `attention` and `medispipe_final` projects; the binary DAN state dict derives from the `DAN` transfer-learning experiment. Relative source paths and file hashes are retained in `SOURCE_PROVENANCE.json`.
 
 Dependencies and model assets retain their respective upstream terms. This notice does not assert that all components share a single license. No research videos or shared dataset images are redistributed with this repository.
+
+### Shared-pose hand/face graph
+
+`shared_pose_hand_face.py` transforms the graph bundled in the pinned MediaPipe 0.10.21 installation (`mediapipe/modules/holistic_landmark/holistic_landmark_cpu.binarypb`) at runtime. It removes `PoseLandmarkCpu` and feeds the accepted Tasks pose into the existing hand/face subgraphs; the original bundled hand/face model assets remain in the installed package. Upstream source: https://github.com/google-ai-edge/mediapipe/tree/v0.10.21/mediapipe/modules/holistic_landmark . No extra model weights are copied into this repository.

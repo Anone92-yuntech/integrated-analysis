@@ -36,6 +36,19 @@ def calibrate(item, reference=None):
 
 
 class PostureGeometryTests(unittest.TestCase):
+    def test_default_one_second_hold_confirms_at_exact_boundary(self):
+        item = TableRestDetector(PostureConfig(baseline_seconds=.2, baseline_min_samples=3))
+        self.assertEqual(item.config.hold_seconds, 1)
+        calibrate(item)
+        for ms in range(300, 1201, 100):
+            self.assertEqual(item.update(pose(head_y=90, arm_y=90), ms).state, 'candidate')
+        almost = item.update(pose(head_y=90, arm_y=90), 1299)
+        self.assertEqual(almost.state, 'candidate')
+        self.assertAlmostEqual(almost.held_seconds, .999)
+        confirmed = item.update(pose(head_y=90, arm_y=90), 1300)
+        self.assertEqual(confirmed.state, 'resting')
+        self.assertEqual(confirmed.held_seconds, 1)
+
     def test_baseline_requires_both_time_and_sample_count(self):
         item = TableRestDetector(PostureConfig(baseline_seconds=0.2, baseline_min_samples=5))
         self.assertEqual(item.update(pose(), 0).state, "calibrating")
@@ -142,20 +155,21 @@ class PostureGeometryTests(unittest.TestCase):
                 self.assertEqual(result.detail, "forearm_unavailable")
 
     def test_frozen_head_anchor_cannot_change_to_other_face_points(self):
-        item = detector()
+        item = detector(allow_head_fallback=False)
         calibrate(item)
         current = pose(head_y=180)
         current.visibility[0] = 0
         result = item.update(current, 300)
         self.assertEqual(result.state, "unknown")
         self.assertEqual(result.detail, "head_unavailable")
+        self.assertIsNone(result.head_landmark_index)
         self.assertTrue(item.baseline_ready)
 
     def test_face_fallback_requires_three_points_and_keeps_exact_subset(self):
         reference = pose()
         reference.visibility[:11] = 0
         reference.visibility[[1, 4, 7]] = 1
-        item = detector()
+        item = detector(allow_head_fallback=False)
         self.assertEqual(calibrate(item, reference).state, "normal")
         current = pose(head_y=180)
         current.visibility[:11] = 0

@@ -1,7 +1,9 @@
 """Video-wide seat reference from ten seconds of stable observed boxes.
 
 Calibration uses real detector matches without a pose-quality gate. A frozen
-reference survives target reselection. All deadlines use source-video time.
+reference survives target reselection unless both real-box and target-pose
+evidence stay unavailable beyond the configured loss duration. All deadlines
+use source-video time.
 """
 from __future__ import annotations
 
@@ -26,16 +28,20 @@ class SeatConfig:
     return_seconds: float = 0.7
     max_gap_seconds: float = 0.25
     confidence: float = 0.7
-    iou_threshold: float = 0.5
-    departure_seconds: float = 2.0
+    iou_threshold: float | None = None  # Deprecated alias for coverage_threshold.
+    departure_seconds: float = 1.0
     # Deprecated constructor alias. Toy/pose inputs no longer gate departure.
     departure_no_toy_seconds: float | None = None
     reselect_iou_min: float = 0.5
     reselect_iou_max: float = 0.7
     reselect_seconds: float = 5.0
     reselect_average_seconds: float = 10.0
+    tracking_loss_seconds: float = 1.5
+    coverage_threshold: float = 0.5
 
     def __post_init__(self) -> None:
+        if self.iou_threshold is not None:
+            object.__setattr__(self, 'coverage_threshold', self.iou_threshold)
         if self.departure_no_toy_seconds is not None:
             value = self.departure_no_toy_seconds
             if isinstance(value, bool) or not isfinite(value) or value <= 0:
@@ -44,7 +50,7 @@ class SeatConfig:
         for name in ("baseline_seconds", "max_displacement_ratio",
                      "manual_window_seconds", "departure_ratio", "hold_seconds",
                      "return_seconds", "max_gap_seconds", "departure_seconds",
-                     "reselect_seconds", "reselect_average_seconds"):
+                     "reselect_seconds", "reselect_average_seconds", "tracking_loss_seconds"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive")
@@ -53,8 +59,9 @@ class SeatConfig:
             raise ValueError("min_samples must be a positive integer")
         if not isfinite(self.confidence) or not 0 <= self.confidence <= 1:
             raise ValueError("confidence must lie between zero and one")
-        if not isfinite(self.iou_threshold) or not 0 < self.iou_threshold <= 1:
-            raise ValueError("iou_threshold must be finite and in (0,1]")
+        if (isinstance(self.coverage_threshold, bool)
+                or not isfinite(self.coverage_threshold) or not 0 < self.coverage_threshold <= 1):
+            raise ValueError("coverage_threshold must be finite and in (0,1]")
         for name in ("reselect_iou_min", "reselect_iou_max"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isfinite(value):
@@ -92,16 +99,22 @@ class SeatResult:
     last_reselection_roi: tuple[float, float, float, float] | None = None
     last_reselection_sample_count: int = 0
     departure_event: dict | None = None
+    dual_loss_seconds: float = 0.0
+    dual_loss_active: bool = False
+    invalidation_event: dict | None = None
+    invalidation_count: int = 0
+    coverage: float | None = None
 
 
 class SeatDetector:
-    """Freeze mean bbox corners, then compare each observed box by IoU.
+    """Use intersection / frozen seat area for presence and departure.
 
     Stable centers stay within max_displacement_ratio times the initial box
     width of the first center, preventing slow drift through small frame steps.
     The boundary is inclusive. An optional constructor ROI is used directly.
     Later manual boxes require the interval [cancel, cancel + 10 seconds).
-    Return after departure additionally needs trusted head/shoulder points.
+    IoU is retained independently for automatic reference updates. Updates
+    after departure additionally require trusted head/shoulders and center.
     """
 
     def __init__(self, config: SeatConfig | None = None, roi: Any = None) -> None:
@@ -128,6 +141,9 @@ class SeatDetector:
         self._last_reselection_time_seconds: float | None = None
         self._last_reselection_roi: tuple[float, float, float, float] | None = None
         self._last_reselection_sample_count = 0
+        self._dual_loss_started_ms: int | None = None
+        self._invalidation_event: dict | None = None
+        self._invalidation_count = 0
         self._clear_reselection()
         self._clear_calibration()
         if roi is not None:
@@ -155,6 +171,8 @@ class SeatDetector:
 
         A new video normally uses a new detector. An explicit full reset also
         clears cancellation deadlines and permits the source clock to restart.
+        A preserving reset keeps the simultaneous-loss clock: repeated target
+        reselection during an outage must not keep a stale seat forever.
         """
         self._clear_calibration()
         self._identity_key = None
@@ -168,7 +186,10 @@ class SeatDetector:
         self._mediapipe_detected = None
         self._clear_reselection()
         self._reselection_event = None
+        self._invalidation_event = None
         if not preserve_reference:
+            self._dual_loss_started_ms = None
+            self._invalidation_count = 0
             self._seat_roi = None
             self._baseline_anchor = None
             self._reference_source = None
@@ -186,6 +207,8 @@ class SeatDetector:
         """Clear the seat and open a source-time manual replacement window."""
         timestamp_ms = self._control_time(timestamp_ms)
         self._control_timestamp_ms = timestamp_ms
+        self._dual_loss_started_ms = None
+        self._invalidation_event = None
         self._seat_roi = None
         self._baseline_anchor = None
         self._reference_source = None
@@ -300,6 +323,18 @@ class SeatDetector:
         value = intersection / union
         return value if isfinite(value) else None
 
+    @staticmethod
+    def _coverage(person: np.ndarray, seat: np.ndarray) -> float | None:
+        """Fraction of the seat rectangle covered by the observed person box."""
+        overlap = np.maximum(0.0, np.minimum(person[2:], seat[2:])
+                             - np.maximum(person[:2], seat[:2]))
+        intersection = float(np.prod(overlap))
+        area = float(np.prod(seat[2:] - seat[:2]))
+        if not isfinite(area) or area <= 0 or not isfinite(intersection):
+            return None
+        value = intersection / area
+        return value if isfinite(value) and 0 <= value <= 1 else None
+
     def _point(self, pose: MappedPose, index: int) -> np.ndarray | None:
         try:
             point = np.asarray(pose.points[index], dtype=float)
@@ -343,6 +378,8 @@ class SeatDetector:
         self._displacement_ratio: float | None = None
 
     def _freeze(self, box: np.ndarray, source: str, *, preserve_history: bool = False) -> None:
+        self._dual_loss_started_ms = None
+        self._invalidation_event = None
         self._seat_roi = box.copy()
         self._baseline_anchor = (box[:2] + box[2:]) / 2
         self._reference_source = source
@@ -355,6 +392,85 @@ class SeatDetector:
         self._away = False
         self._clear_reselection(clear_history=not preserve_history)
         self._reselection_event = None
+
+    def _observed_box(self, track: TrackObservation | None, frame_shape: Any):
+        """Return only the current real valid detector match, plus its reason."""
+        frame_box = None if frame_shape is None else self._frame_box(frame_shape)
+        if track is None or not track.observed:
+            return None, frame_box, "target_not_observed"
+        box = self._box(track.bbox)
+        if box is None:
+            return None, frame_box, "invalid_person_box"
+        if frame_shape is not None:
+            if frame_box is None:
+                return None, frame_box, "invalid_frame_shape"
+            if np.any(np.minimum(box[2:], frame_box[2:]) <= np.maximum(box[:2], frame_box[:2])):
+                return None, frame_box, "person_box_outside_frame"
+        return box, frame_box, None
+
+    def _fallback_pose_valid(self, pose: MappedPose | None,
+                             frame_box: np.ndarray | None) -> bool:
+        """Conservative direct-call fallback when upstream supplies no flag.
+
+        An explicit mediapipe_detected flag is upstream validated target-pose
+        evidence and is independent of the detector-box signal. Without it,
+        require trusted head/shoulder geometry rather than object presence.
+        """
+        if pose is None:
+            return False
+        shoulders = [self._point(pose, i) for i in (11, 12)]
+        if any(point is None for point in shoulders):
+            return False
+        head = self._point(pose, 0)
+        if head is None:
+            face = [point for i in range(1, 11)
+                    if (point := self._point(pose, i)) is not None]
+            if len(face) < 3:
+                return False
+            head = np.median(face, axis=0)
+        width = float(np.linalg.norm(shoulders[0] - shoulders[1]))
+        if width < 4 or np.linalg.norm(head - np.mean(shoulders, axis=0)) > 2.5 * width:
+            return False
+        return (frame_box is None
+                or all(self._inside(point, frame_box) for point in (head, *shoulders)))
+
+    def _observe_dual_loss(self, box_valid: bool, pose_valid: bool,
+                           timestamp_ms: int) -> None:
+        """Video-wide loss guard, unaffected by target-reselection churn."""
+        if box_valid or pose_valid:
+            self._dual_loss_started_ms = None
+            return
+        if self._dual_loss_started_ms is None:
+            self._dual_loss_started_ms = timestamp_ms
+        loss_ms = timestamp_ms - self._dual_loss_started_ms
+        if (not self.baseline_ready
+                or loss_ms <= self.config.tracking_loss_seconds * 1000):
+            return
+        previous_roi = self.seat_roi
+        self._invalidation_count += 1
+        self._invalidation_event = {
+            "source_time_seconds": timestamp_ms / 1000,
+            "loss_start_seconds": self._dual_loss_started_ms / 1000,
+            "loss_seconds": loss_ms / 1000,
+            "previous_roi": list(previous_roi),
+            "reference_version": self._reference_version,
+            "reason": "both_person_box_and_pose_unavailable",
+        }
+        self._seat_roi = None
+        self._baseline_anchor = None
+        self._reference_source = None
+        self._away = False
+        self._departure_started_ms = None
+        self._departure_confirmation_started_ms = None
+        self._departure_event = None
+        self._no_toy_started_ms = None
+        self._clear_reselection()
+        self._reselection_event = None
+        self._clear_calibration()
+        # Automatic invalidation immediately returns to automatic selection.
+        # Only an explicit C command opens the manual ten-second interval.
+        self._manual_started_ms = None
+        self._manual_deadline_ms = None
 
     def _clear_reselection(self, *, clear_history: bool = True) -> None:
         self._reselect_started_ms: int | None = None
@@ -415,7 +531,7 @@ class SeatDetector:
         return new_iou
 
     def _result(self, state: str, detail: str, timestamp_ms: int,
-                iou: float | None = None) -> SeatResult:
+                iou: float | None = None, coverage: float | None = None) -> SeatResult:
         anchor = None if self._baseline_anchor is None else tuple(map(float, self._baseline_anchor))
         held = (0.0 if self._departure_started_ms is None
                 else max(0.0, (timestamp_ms - self._departure_started_ms) / 1000))
@@ -423,7 +539,7 @@ class SeatDetector:
                    else max(0.0, (timestamp_ms - self._baseline_started_ms) / 1000))
         return SeatResult(state, detail, displacement_ratio=self._displacement_ratio,
                           held_seconds=held, seat_roi=self.seat_roi,
-                          baseline_anchor=anchor, iou=iou,
+                          baseline_anchor=anchor, iou=iou, coverage=coverage,
                           calibration_seconds=elapsed,
                           calibration_samples=len(self._box_samples),
                           manual_remaining_seconds=self.manual_remaining_seconds(timestamp_ms),
@@ -448,7 +564,12 @@ class SeatDetector:
                           last_reselection_time_seconds=self._last_reselection_time_seconds,
                           last_reselection_roi=self._last_reselection_roi,
                           last_reselection_sample_count=self._last_reselection_sample_count,
-                          departure_event=self._departure_event)
+                          departure_event=self._departure_event,
+                          dual_loss_seconds=(0.0 if self._dual_loss_started_ms is None
+                              else (timestamp_ms - self._dual_loss_started_ms) / 1000),
+                          dual_loss_active=self._dual_loss_started_ms is not None,
+                          invalidation_event=self._invalidation_event,
+                          invalidation_count=self._invalidation_count)
 
     def _unknown(self, detail: str, timestamp_ms: int) -> SeatResult:
         self._departure_started_ms = None
@@ -479,9 +600,11 @@ class SeatDetector:
         self._last_timestamp_ms = timestamp_ms
         self._reselection_event = None
         self._departure_event = None
+        self._invalidation_event = None
         self._toy_trigger = toy_trigger
-        self._mediapipe_detected = (pose is not None if mediapipe_detected is None
-                                    else mediapipe_detected)
+        box, frame_box, box_failure = self._observed_box(track, frame_shape)
+        self._mediapipe_detected = (self._fallback_pose_valid(pose, frame_box)
+                                    if mediapipe_detected is None else mediapipe_detected)
         key = (identity_key if identity_key is not None
                else track.track_id if track is not None else self._identity_key)
         if self._identity_initialized and key != self._identity_key:
@@ -493,23 +616,17 @@ class SeatDetector:
             self._clear_reselection()
         self._identity_key, self._identity_initialized = key, True
         if gap is not None and gap > self.config.max_gap_seconds * 1000:
+            self._dual_loss_started_ms = None
             self._departure_started_ms = None
             self._departure_confirmation_started_ms = None
             self._no_toy_started_ms = None
             self._clear_reselection()
             if not self.baseline_ready:
                 self._clear_calibration()
-        if track is None or not track.observed:
-            return self._unknown("target_not_observed", timestamp_ms)
-        box = self._box(track.bbox)
-        if box is None:
-            return self._unknown("invalid_person_box", timestamp_ms)
-        frame_box = None if frame_shape is None else self._frame_box(frame_shape)
-        if frame_shape is not None:
-            if frame_box is None:
-                return self._unknown("invalid_frame_shape", timestamp_ms)
-            if np.any(np.minimum(box[2:], frame_box[2:]) <= np.maximum(box[:2], frame_box[:2])):
-                return self._unknown("person_box_outside_frame", timestamp_ms)
+        self._observe_dual_loss(box is not None, self._mediapipe_detected, timestamp_ms)
+        if box_failure is not None:
+            return self._unknown("seat_cancelled_dual_tracking_loss"
+                                 if self._invalidation_event else box_failure, timestamp_ms)
         center = (box[:2] + box[2:]) / 2
         self._record_observed_box(box, timestamp_ms)
         if not self.baseline_ready:
@@ -539,12 +656,13 @@ class SeatDetector:
             self._manual_started_ms = None
             self._manual_deadline_ms = None
         iou = self._iou(box, self._seat_roi)
-        if iou is None:
+        coverage = self._coverage(box, self._seat_roi)
+        if iou is None or coverage is None:
             return self._unknown("invalid_box_iou", timestamp_ms)
         # A confirmed departure cannot be erased by an automatic reference
         # update. First require the observed return geometry and trusted pose.
         if self._away:
-            returned = (iou >= self.config.iou_threshold
+            returned = (coverage >= self.config.coverage_threshold
                         and self._inside(center, self._seat_roi)
                         and self._head_shoulders_valid(pose, box, frame_box))
             if returned:
@@ -553,16 +671,19 @@ class SeatDetector:
                 self._clear_reselection(clear_history=False)
         if not self._away:
             iou = self._observe_reselection(box, timestamp_ms, iou)
-        # Departure is now solely a continuous interval of observed low IoU.
+            coverage = self._coverage(box, self._seat_roi)
+            if coverage is None:
+                return self._unknown('invalid_seat_coverage', timestamp_ms)
+        # Departure uses seat coverage, never the box-union denominator.
         # Toy/MediaPipe values remain diagnostic and cannot reset this clock.
-        low_iou = iou < self.config.iou_threshold
+        low_coverage = coverage < self.config.coverage_threshold
         no_toy_trigger = toy_trigger is not True
-        if low_iou and no_toy_trigger:
+        if low_coverage and no_toy_trigger:
             if self._no_toy_started_ms is None:
                 self._no_toy_started_ms = timestamp_ms
         else:
             self._no_toy_started_ms = None
-        if low_iou:
+        if low_coverage:
             if self._departure_started_ms is None:
                 self._departure_started_ms = timestamp_ms
         else:
@@ -571,9 +692,9 @@ class SeatDetector:
         departure_ready = (self._departure_started_ms is not None
                         and timestamp_ms-self._departure_started_ms
                         >= self.config.departure_seconds * 1000)
-        if low_iou:
+        if low_coverage:
             if not departure_ready:
-                return self._result("candidate", "awaiting_departure_conditions", timestamp_ms, iou)
+                return self._result("candidate", "awaiting_departure_conditions", timestamp_ms, iou, coverage)
             self._away = True
             if self._departure_confirmation_started_ms != self._departure_started_ms:
                 self._departure_confirmation_started_ms = self._departure_started_ms
@@ -581,17 +702,18 @@ class SeatDetector:
                     "source_time_seconds": timestamp_ms/1000,
                     "condition_start_seconds": self._departure_started_ms/1000,
                     "iou": iou,
+                    "coverage": coverage,
                     "seat_roi": list(self.seat_roi),
                     "reference_version": self._reference_version,
                 }
-            return self._result("away", "box_iou_low_and_departure_duration", timestamp_ms, iou)
+            return self._result("away", "seat_coverage_low_and_departure_duration", timestamp_ms, iou, coverage)
         if self._away:
-            # Keep the trusted return check, but never emit active departure
-            # after the low-IoU condition has ceased to hold.
+            # Coverage alone means seated. The outstanding trusted-return
+            # latch blocks reference updates, not the visible seat status.
             if not self._inside(center, self._seat_roi):
-                return self._result("candidate", "awaiting_box_center_return", timestamp_ms, iou)
+                return self._result("seated", "awaiting_box_center_return", timestamp_ms, iou, coverage)
             if not self._head_shoulders_valid(pose, box, frame_box):
-                return self._result("candidate", "awaiting_return_pose", timestamp_ms, iou)
+                return self._result("seated", "awaiting_return_pose", timestamp_ms, iou, coverage)
             self._away = False
         self._departure_started_ms = None
-        return self._result("seated", "observed_box_inside_seat", timestamp_ms, iou)
+        return self._result("seated", "observed_box_inside_seat", timestamp_ms, iou, coverage)

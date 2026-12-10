@@ -262,24 +262,24 @@ class IntegratedSeatTests(unittest.TestCase):
         missing = detector.update(None, shifted(observed=False), 3400, toy_trigger=False)
         self.assertEqual(missing.state, 'unknown')
         self.assertEqual(missing.seat_roi, before.seat_roi)
-        self.assertEqual(detector.update(None, track(), 3500, toy_trigger=False).state, 'candidate')
+        self.assertEqual(detector.update(None, track(), 3500, toy_trigger=False).state, 'seated')
         rejected = pose()
         rejected.presence[11] = .69
-        self.assertEqual(detector.update(rejected, track(), 3600, toy_trigger=False).state, 'candidate')
+        self.assertEqual(detector.update(rejected, track(), 3600, toy_trigger=False).state, 'seated')
         self.assertEqual(detector.update(pose(), track(), 3700, toy_trigger=False).state, 'seated')
 
-    def test_iou_half_boundary_does_not_trigger_departure(self):
+    def test_coverage_half_boundary_does_not_trigger_departure(self):
         detector = SeatDetector(roi=(150, 150, 450, 450))
-        at_half = track((250, 150, 550, 450))
+        at_half = track((300, 150, 600, 450))
         for ms in range(0, 3001, 100):
             result = detector.update(None, at_half, ms, toy_trigger=False)
-        self.assertEqual(result.iou, .5)
+        self.assertEqual(result.coverage, .5)
         self.assertEqual(result.state, 'seated')
         self.assertEqual(result.no_toy_seconds, 0)
-        self.assertEqual(detector.update(None, track((251, 150, 551, 450)), 3100,
+        self.assertEqual(detector.update(None, track((301, 150, 601, 450)), 3100,
                                          toy_trigger=False).state, 'candidate')
         for ms in range(3200, 6101, 100):
-            result = detector.update(None, track((251, 150, 551, 450)), ms, toy_trigger=False)
+            result = detector.update(None, track((301, 150, 601, 450)), ms, toy_trigger=False)
         self.assertEqual(result.state, 'away')
 
     def test_initial_cli_roi_is_direct_and_does_not_open_manual_window(self):

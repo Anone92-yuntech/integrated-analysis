@@ -372,6 +372,76 @@ class WindowLogTests(unittest.TestCase):
         self.assertEqual(row["seat_reselection_count"], 0)
         self.assertEqual(json.loads(row["seat_reselection_events_json"]), [])
 
+    def test_dual_loss_event_is_retained_without_selected_target(self):
+        log, _ = self.make()
+        event = dict(source_time_seconds=1.6, loss_start_seconds=0,
+                     duration_seconds=1.6, previous_roi=[10, 20, 110, 220],
+                     reason="tracking_and_pose_lost")
+        self.add(log, 1500, target=None,
+                 seat=dict(dual_loss_seconds=1.5, dual_loss_active=True))
+        self.add(log, 1600, target=None, seat=dict(dual_loss_seconds=1.6,
+                 dual_loss_active=True, invalidation_count=1, invalidation_event=event))
+        row = log.finish(1.7)[0]
+        self.assertTrue(row["unselected"])
+        self.assertEqual(row["seat_dual_loss_seconds"], 1.6)
+        self.assertEqual(row["seat_dual_loss_active"], 1)
+        self.assertEqual(row["seat_invalidation_count"], 1)
+        self.assertEqual(json.loads(row["seat_invalidation_events_json"]), [event])
+        self.assertEqual(row["seat_leave_active_frames"], 0)
+
+    def test_dual_loss_snapshots_are_last_values_and_events_are_not_replayed(self):
+        log, _ = self.make(max_gap_seconds=10)
+        event = dict(source_time_seconds=1.6, previous_roi=[10, 20, 110, 220])
+        self.add(log, 1600, seat=dict(dual_loss_seconds=1.6, dual_loss_active=True,
+                      invalidation_count=1, invalidation_event=event))
+        self.add(log, 1700, seat=dict(dual_loss_seconds=0, dual_loss_active=False, invalidation_count=1))
+        first = self.add(log, 5000, seat=dict(invalidation_count=1))[0]
+        second = log.finish(5.1)[0]
+        self.assertEqual(first["seat_dual_loss_seconds"], 0)
+        self.assertEqual(first["seat_dual_loss_active"], 0)
+        self.assertEqual(json.loads(first["seat_invalidation_events_json"]), [event])
+        self.assertEqual(json.loads(second["seat_invalidation_events_json"]), [])
+        self.assertEqual(second["seat_invalidation_count"], 1)
+
+    def test_invalidation_event_at_boundary_is_only_in_later_window(self):
+        log, _ = self.make()
+        self.add(log, 4999, target=None)
+        event = dict(source_time_seconds=5, previous_roi=[1, 2, 3, 4])
+        first = self.add(log, 5000, target=None,
+                          seat=dict(invalidation_count=1, invalidation_event=event))[0]
+        second = log.finish(5.1)[0]
+        self.assertEqual(json.loads(first["seat_invalidation_events_json"]), [])
+        self.assertEqual(json.loads(second["seat_invalidation_events_json"]), [event])
+
+    def test_invalidation_events_are_id_and_generation_isolated(self):
+        log, _ = self.make()
+        events = [dict(source_time_seconds=t) for t in (1, 2)]
+        self.add(log, 1000, target=1, seat=dict(invalidation_event=events[0], invalidation_count=1))
+        self.add(log, 2000, target=None, generation=1,
+                 seat=dict(invalidation_event=events[1], invalidation_count=2))
+        self.add(log, 2100, target=1, generation=2, seat=dict(invalidation_count=2))
+        rows = log.finish(2.2)
+        self.assertEqual([json.loads(r["seat_invalidation_events_json"]) for r in rows],
+                         [[events[0]], [events[1]], []])
+        self.assertEqual([r["seat_invalidation_count"] for r in rows], [1, 2, 2])
+
+    def test_invalid_dual_loss_data_does_not_consume_frame(self):
+        log, _ = self.make()
+        bad = [dict(dual_loss_seconds=-1), dict(dual_loss_seconds=float("nan")),
+               dict(dual_loss_active=2), dict(dual_loss_active="false"),
+               dict(invalidation_count=True), dict(invalidation_count=-1),
+               dict(invalidation_event={"source_time_seconds": .5}),
+               dict(invalidation_event={"source_time_seconds": 1, "duration_seconds": float("nan")})]
+        for values in bad:
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                self.add(log, 1000, target=None, seat=values)
+        self.add(log, 1000, target=None)
+        row = log.finish(1.1)[0]
+        self.assertEqual(row["frame_count"], 1)
+        self.assertEqual(row["seat_dual_loss_seconds"], 0)
+        self.assertEqual(row["seat_invalidation_count"], 0)
+        self.assertEqual(json.loads(row["seat_invalidation_events_json"]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

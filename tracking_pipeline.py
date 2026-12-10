@@ -1,7 +1,7 @@
 """Detector -> official OC-SORT -> shoulder initialization -> target-only pose."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import math
 import tempfile
@@ -67,16 +67,20 @@ class PipelineConfig:
     detection_confidence: float = 0.35
     detector_label: str = ""
     auto_reset_seconds: float = 0.0
-    pose_recovery_seconds: float = 2.0
+    pose_recovery_seconds: float = 0.0  # 0 disables timed model rebuilds.
     pose_reselect_seconds: float = 10.0
     posture_baseline_seconds: float = 2.0
     posture_head_drop_ratio: float = 0.30
     posture_forearm_distance_ratio: float = 0.35
-    posture_hold_seconds: float = 1.5
+    posture_hold_seconds: float = 1.0
     posture_max_gap_seconds: float = 0.25
     retain_target_on_loss: bool = False
     # The attention app analyses hands/toys and does not require table-rest landmarks.
     require_posture_landmarks: bool = True
+    partial_table_rest: bool = True
+    posture_head_height_only: bool = False
+    posture_use_toy_board: bool = False
+    posture_toy_board_tolerance: float = .35
 
     def __post_init__(self):
         if not math.isfinite(self.auto_reset_seconds) or self.auto_reset_seconds < 0:
@@ -85,6 +89,8 @@ class PipelineConfig:
             raise ValueError("pose_recovery_seconds must be finite and nonnegative")
         if not math.isfinite(self.pose_reselect_seconds) or self.pose_reselect_seconds < 0:
             raise ValueError("pose_reselect_seconds must be finite and nonnegative")
+        if not math.isfinite(self.posture_toy_board_tolerance) or self.posture_toy_board_tolerance <= 0:
+            raise ValueError("posture_toy_board_tolerance must be finite and positive")
         self.posture_config()  # Validate before creating any model resources.
 
     def posture_config(self):
@@ -95,6 +101,8 @@ class PipelineConfig:
             hold_seconds=self.posture_hold_seconds,
             confidence=self.landmark_confidence,
             max_gap_seconds=self.posture_max_gap_seconds,
+            allow_head_fallback=self.partial_table_rest,
+            head_height_only=self.posture_head_height_only or self.posture_use_toy_board,
         )
 
 
@@ -113,6 +121,11 @@ class FrameAnalysis:
     posture: PostureResult | None = None
     pose_recovery_count: int = 0
     pose_failure_seconds: float = 0.0
+    pose_landmarks: object | None = None
+    pose_crop_rect: tuple[int, int, int, int] | None = None
+    posture_identity_trusted: bool = False
+    posture_partial_pose: bool = False
+    posture_points: np.ndarray | None = None
 
 
 class TrackingPipeline:
@@ -174,7 +187,10 @@ class TrackingPipeline:
         self._pose_failure_started_ms = None
         self._pose_retry_ms = None
         self.pose_failure_seconds = 0.0
-        self.posture_detector = TableRestDetector(config.posture_config())
+        if hasattr(self, 'posture_detector'):
+            self.posture_detector.reset_observations()
+        else:
+            self.posture_detector = TableRestDetector(config.posture_config())
 
     def _reinitialize(self, reason):
         """Start fresh shoulder selection without resetting OC-SORT or video time."""
@@ -199,7 +215,7 @@ class TrackingPipeline:
         """Separate track loss, short VIDEO retries and persistent pose failure."""
         if target_observed:
             self._failure_started_ms = None
-            if state == "locked":
+            if state in ("locked", "partial_pose"):
                 self._pose_failure_started_ms = None
                 self._pose_retry_ms = None
                 self.pose_failure_seconds = 0.0
@@ -213,7 +229,8 @@ class TrackingPipeline:
                 return self._reinitialize("auto_reset_pose_failed")
             retry_from = (self._pose_retry_ms if self._pose_retry_ms is not None
                           else self._pose_failure_started_ms)
-            if timestamp_ms - retry_from >= self.config.pose_recovery_seconds * 1000:
+            if (self.config.pose_recovery_seconds > 0
+                    and timestamp_ms - retry_from >= self.config.pose_recovery_seconds * 1000):
                 self._close_video_pose()
                 self.pose_recovery_count += 1
                 self._pose_retry_ms = timestamp_ms
@@ -255,17 +272,41 @@ class TrackingPipeline:
             return None, None, reason
         return sample, map_pose_to_original(landmarks, rectangle), ""
 
+    @staticmethod
+    def _partial_posture_ambiguity(signature, track, observed):
+        """Reject partial pose evidence that fits a competing observed person."""
+        center = signature.mean(axis=0)
+        source = np.asarray(track.bbox, dtype=float)
+        def fit(box):
+            return float(np.linalg.norm((center-(box[:2]+box[2:])/2)/(box[2:]-box[:2])))
+        source_fit = fit(source)
+        for other in observed:
+            if not other.observed or other.track_id == track.track_id:
+                continue
+            box = np.asarray(other.bbox, dtype=float)
+            if box.shape != (4,) or not np.isfinite(box).all() or np.any(box[2:] <= box[:2]):
+                continue
+            margin = (box[2:]-box[:2])*.06
+            inside = np.all(signature >= box[:2]-margin) and np.all(signature <= box[2:]+margin)
+            if inside and fit(box) <= source_fit+.07:
+                return f'partial_posture_ambiguous_with_id_{other.track_id}'
+        return ''
+
     def process(self, frame: np.ndarray, timestamp_ms: int,
-                frame_index: int) -> FrameAnalysis:
+                frame_index: int, *, detections=None) -> FrameAnalysis:
         if timestamp_ms <= self._last_timestamp:
             raise ValueError("Frame timestamps must strictly increase")
         self._last_timestamp = timestamp_ms
-        detections = self.detector.detect(frame)
+        # Optional same-frame detections let the owner schedule independent
+        # toy inference after GPU person detection, alongside CPU pose work.
+        if detections is None:
+            detections = self.detector.detect(frame)
         tracks = self.tracker.update(detections, frame.shape, timestamp_ms)
         self._last_tracks = tracks
         observed = [track for track in tracks if track.observed]
         self.selector.observe(tracks, timestamp_ms)
         pose = None
+        pose_landmarks, pose_crop_rect = None, None
         state, detail = "waiting", "Waiting for people"
 
         if self.selector.target_id is None:
@@ -300,6 +341,9 @@ class TrackingPipeline:
 
         target_id = self.selector.target_id
         posture = None
+        posture_pose, partial_candidate = None, None
+        posture_identity_trusted, posture_partial_pose = False, False
+        posture_points, posture_rejection = None, ''
         if target_id is not None:
             raw_target = next((item for item in observed if item.track_id == target_id), None)
             track, reason = self.selector.target_observation(timestamp_ms)
@@ -330,6 +374,13 @@ class TrackingPipeline:
                         sample, mapped, reason = self._evaluate(
                             result, rectangle, track, observed, for_selection=False
                         )
+                        if (mapped is None and self.config.partial_table_rest
+                                and self.posture_detector.baseline_ready
+                                and reason in {'low_shoulder_confidence', 'missing_shoulders',
+                                               'nonfinite_shoulder_data', 'shoulders_outside_person',
+                                               'implausible_shoulder_width', 'head_outside_person'}
+                                and result.pose_landmarks):
+                            partial_candidate = map_pose_to_original(result.pose_landmarks[0], rectangle)
                     if mapped is not None:
                         # Track ID alone is not an identity guarantee. Reject a
                         # sudden pose-anchor jump rather than draw another person.
@@ -350,6 +401,10 @@ class TrackingPipeline:
                         else:
                             pose = mapped
                         if pose is not None:
+                            posture_pose = pose
+                            posture_identity_trusted = True
+                            pose_landmarks = result.pose_landmarks[0]
+                            pose_crop_rect = rectangle
                             self.identity_uncertain = False
                             self.last_anchor, self.last_anchor_time = anchor, timestamp_ms
                             self.last_anchor_scale = scale
@@ -358,9 +413,28 @@ class TrackingPipeline:
                         detail = reason
                         # Missing pose evidence is unknown, not evidence that the
                         # tracked person changed. Retry this ID with its own clock.
+                    if (pose is None and partial_candidate is not None
+                            and (self.last_anchor is not None or self.selector.selection_reason == 'manual_id')
+                            and not self.identity_uncertain):
+                        signature, posture_rejection = self.posture_detector.evidence_signature(
+                            partial_candidate, track.bbox)
+                        if signature is not None:
+                            posture_rejection = self._partial_posture_ambiguity(signature, track, observed)
+                            if posture_rejection:
+                                self.identity_uncertain = True
+                                state, detail = 'uncertain', posture_rejection
+                                self._close_video_pose()
+                            else:
+                                posture_pose, posture_points = partial_candidate, signature
+                                posture_identity_trusted, posture_partial_pose = True, True
+                                detail = ('partial_posture_head' if self.posture_detector.config.head_height_only
+                                          else 'partial_posture_landmarks')
+                                state = 'partial_pose'
             posture = self.posture_detector.update(
-                pose, timestamp_ms, bbox=raw_target.bbox if raw_target is not None else None
+                posture_pose, timestamp_ms, bbox=raw_target.bbox if raw_target is not None else None
             )
+            if posture_pose is None and posture_rejection:
+                posture = replace(posture, detail=posture_rejection)
             if self.config.require_posture_landmarks and state == "locked" and posture.state == "unknown":
                 state, detail = "pose_uncertain", "posture_landmarks_missing"
             state, detail = self._recover_if_needed(
@@ -370,11 +444,15 @@ class TrackingPipeline:
             if target_id is None:
                 pose = None
                 posture = None
+                pose_landmarks, pose_crop_rect = None, None
+                posture_identity_trusted, posture_partial_pose, posture_points = False, False, None
         return FrameAnalysis(tracks, target_id, pose, state, detail,
                              self.selector.statistics(), timestamp_ms,
                              self.selection_generation, self.auto_reset_count,
                              self.last_auto_reset_reason, posture,
-                             self.pose_recovery_count, self.pose_failure_seconds)
+                             self.pose_recovery_count, self.pose_failure_seconds,
+                             pose_landmarks, pose_crop_rect,
+                             posture_identity_trusted, posture_partial_pose, posture_points)
 
     def close(self):
         try:

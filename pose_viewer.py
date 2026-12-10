@@ -37,8 +37,11 @@ STATE_LABELS = {
     "locked": "目標鎖定", "lost": "目標遺失",
     "pose_uncertain": "姿態遮擋／無法判定", "uncertain": "身分不確定／保留 ID",
     "reinitializing": "自動重新初始化",
+    'partial_pose': '趴桌使用可信局部骨架',
 }
 REASONS = {
+    'partial_posture_landmarks': '身分可信，趴桌改用有效頭部與前臂點',
+    'partial_posture_head': '身分可信，趴桌使用有效頭部點',
     "waiting_for_people": "等待穩定的人物偵測",
     "collecting_valid_shoulders": "等待至少一人的肩寬樣本達標",
     "only_qualified_candidate": "僅一人肩寬達標，鎖定該 ID",
@@ -81,6 +84,13 @@ REASONS = {
     "posture_conditions_not_met": "頭部下降或靠近前臂條件尚未同時符合",
     "holding_posture": "頭部已下降且靠近前臂，持續計時中",
     "suspected_table_rest": "符合三項條件：疑似趴桌",
+    "head_at_or_above_baseline": "頭部在基準高度或以上",
+    "holding_head_below_baseline": "頭部低於基準，持續計時中",
+    "head_below_baseline_confirmed": "頭部持續低於基準，已確認負向動作",
+    "toy_board_not_detected": "等待偵測到拼圖板 basic",
+    "head_not_near_toy_board": "頭部未接近拼圖板參考高度",
+    "holding_head_near_toy_board": "頭部接近拼圖板參考高度，持續計時中",
+    "head_near_toy_board_confirmed": "頭部持續接近拼圖板，已確認負向動作",
     "Following selected OC-SORT ID": "只分析鎖定目標，不重新選最小者",
 }
 _SIDEBAR_CACHE = {}
@@ -201,7 +211,8 @@ def _render_sidebar(analysis, video_path, index, count, frame_index,
                  f'追蹤遺失 {config.auto_reset_seconds:g} 秒後重選')
     line(f"{loss_rule}／共 {analysis.auto_reset_count} 次", size=15)
     line(f"姿態不足 {analysis.pose_failure_seconds:.1f}／{config.pose_reselect_seconds:g} 秒後重選", size=15)
-    line(f"每 {config.pose_recovery_seconds:g} 秒重建姿態／恢復 {analysis.pose_recovery_count} 次", size=15)
+    line((f"每 {config.pose_recovery_seconds:g} 秒重建姿態／恢復 {analysis.pose_recovery_count} 次"
+          if config.pose_recovery_seconds > 0 else "姿態持續推論／定時重建已停用"), size=15)
     if analysis.auto_reset_reason:
         line(_reason(analysis.auto_reset_reason), (170, 185, 200), 15)
     posture = analysis.posture
@@ -210,6 +221,8 @@ def _render_sidebar(analysis, video_path, index, count, frame_index,
         line("動作：" + POSTURE_LABELS.get(posture.state, posture.state), color, 21)
         if posture.baseline_head_y is None:
             line(f"坐姿基準：{posture.baseline_samples} 筆／需 {config.posture_baseline_seconds:g} 秒", size=15)
+        elif config.posture_head_height_only:
+            line(f"頭部低於基準 {posture.held_seconds:.1f}／{config.posture_hold_seconds:g} 秒", size=15)
         else:
             drop = '--' if posture.head_drop_ratio is None else f'{posture.head_drop_ratio:.2f}'
             distance = '--' if posture.forearm_distance_ratio is None else f'{posture.forearm_distance_ratio:.2f}'
@@ -458,8 +471,8 @@ def build_parser():
     parser.add_argument('--max-age-seconds', type=float, default=1.0)
     parser.add_argument('--auto-reset-seconds', type=float, default=0.0,
                         help='Continuous missing target detection before reselecting (0=immediate)')
-    parser.add_argument('--pose-recovery-seconds', type=float, default=2.0,
-                        help='Retry target pose after persistent failure; keep ID and baseline (0=immediate)')
+    parser.add_argument('--pose-recovery-seconds', type=float, default=0.0,
+                        help='Timed pose model rebuild interval; 0 disables rebuilds')
     parser.add_argument('--pose-reselect-seconds', type=float, default=10.0,
                         help='Continuous pose failure before fresh shoulder selection; VIDEO retries do not restart this clock (0=immediate)')
     parser.add_argument('--posture-baseline-seconds', type=float, default=2.0,
@@ -468,7 +481,7 @@ def build_parser():
                         help='Minimum head descent divided by calibrated shoulder width')
     parser.add_argument('--posture-forearm-distance-ratio', type=float, default=.35,
                         help='Maximum head-to-forearm distance divided by calibrated shoulder width')
-    parser.add_argument('--posture-hold-seconds', type=float, default=1.5,
+    parser.add_argument('--posture-hold-seconds', type=float, default=1.0,
                         help='Continuous valid source time before suspected table-rest is confirmed')
     parser.add_argument('--posture-max-gap-seconds', type=float, default=.25,
                         help='Break posture evidence when adjacent source timestamps exceed this gap')

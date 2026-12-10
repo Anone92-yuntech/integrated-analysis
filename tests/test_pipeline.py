@@ -152,7 +152,7 @@ class PipelineIntegrationTests(unittest.TestCase):
             self.detector, model, fps=10,
             config=PipelineConfig(init_seconds=2, min_samples=10,
                                   sample_stride=1, stable_observations=3,
-                                  auto_reset_seconds=0.5),
+                                  auto_reset_seconds=0.5, pose_recovery_seconds=2.0),
         )
         self.frame = np.zeros((400, 800, 3), dtype=np.uint8)
         self.index = 0
@@ -476,8 +476,8 @@ class PipelineIntegrationTests(unittest.TestCase):
         self.assertEqual(self.pipeline.selection_generation, generation + 1)
         self.assertIs(self.pipeline.tracker, tracker)
         self.assertIsNot(self.pipeline.selector, old_selector)
-        self.assertIsNot(self.pipeline.posture_detector, old_posture)
-        self.assertFalse(self.pipeline.posture_detector.baseline_ready)
+        self.assertIs(self.pipeline.posture_detector, old_posture)
+        self.assertTrue(self.pipeline.posture_detector.baseline_ready)
         self.assertEqual(self.pipeline.pose_recovery_count, 4)  # Full reset takes priority.
         self.assertTrue(all(instance.closed for instance in self.factory.video_instances()))
         self.assertEqual(sum(len(instance.calls) for instance in self.factory.image_instances()),
@@ -503,7 +503,7 @@ class PipelineIntegrationTests(unittest.TestCase):
         self.assertEqual(second.selection_generation, generation + 1)
         self.assertEqual(second.pose_failure_seconds, 0)
         self.assertEqual(self.pipeline.auto_reset_count, 1)
-        self.assertIsNone(second.posture.baseline_head_y)
+        self.assertEqual(second.posture.baseline_head_y, old_posture._baseline_head_y)
         self.assertEqual(self.detector.calls, tracker.frame_count)
 
     def test_healthy_pose_restarts_full_reselection_clock(self):
@@ -755,7 +755,7 @@ class PipelineIntegrationTests(unittest.TestCase):
         self.assertEqual(sum(len(instance.calls) for instance in self.factory.image_instances()),
                          image_calls)
 
-    def test_zero_pose_recovery_refreshes_only_video_without_duplicate_tracking(self):
+    def test_zero_pose_recovery_disables_timed_rebuild_without_duplicate_tracking(self):
         self.pipeline.config = replace(self.pipeline.config, pose_recovery_seconds=0)
         first = self.lock()
         generation = self.pipeline.selection_generation
@@ -766,13 +766,13 @@ class PipelineIntegrationTests(unittest.TestCase):
         self.assertEqual(result.state, "pose_uncertain")
         self.assertEqual(result.target_id, first.target_id)
         self.assertEqual(self.pipeline.selection_generation, generation)
-        self.assertEqual(self.pipeline.pose_recovery_count, 1)
+        self.assertEqual(self.pipeline.pose_recovery_count, 0)
         self.assertEqual(self.pipeline.auto_reset_count, 0)
         self.assertEqual(self.pipeline.tracker.frame_count, frames_before + 1)
         self.assertEqual(sum(len(instance.calls) for instance in self.factory.image_instances()),
                          image_calls)
         self.pipeline.reset_selection()
-        self.assertEqual(self.pipeline.pose_recovery_count, 1)
+        self.assertEqual(self.pipeline.pose_recovery_count, 0)
         self.assertEqual(self.pipeline.selection_generation, generation + 1)
 
     def test_low_head_remains_invalid_for_initial_shoulder_selection(self):
@@ -800,16 +800,16 @@ class PipelineIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(first_low.pose)
         self.assertEqual(first_low.posture.state, "candidate")
         self.assertEqual(first_low.posture.held_seconds, 0)
-        for _ in range(14):
+        for _ in range(9):
             result = self.step()
             self.assertEqual(result.state, "locked")
             self.assertEqual(result.posture.state, "candidate")
             self.assertEqual(result.target_id, first.target_id)
         result = self.step()
-        self.assertEqual(result.timestamp_ms - first_low.timestamp_ms, 1500)
+        self.assertEqual(result.timestamp_ms - first_low.timestamp_ms, 1000)
         self.assertEqual(result.posture.state, "resting")
         self.assertEqual(result.posture.detail, "suspected_table_rest")
-        self.assertGreaterEqual(result.posture.held_seconds, 1.5)
+        self.assertGreaterEqual(result.posture.held_seconds, 1.0)
         self.assertEqual(self.pipeline.selection_generation, generation)
         self.assertEqual(self.pipeline.auto_reset_count, 0)
         self.assertEqual(self.pipeline.pose_recovery_count, 0)
