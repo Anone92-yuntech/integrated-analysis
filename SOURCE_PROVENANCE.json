@@ -164,7 +164,7 @@
     "behavior_engine.py": "f4e476ba7ed7ed03f2f1605f8df88d7fd241fa3714b7c7085b567dacd2809451",
     "emotion_inference.py": "8b76613f181e6b779ad5cb786c69388d653a2ecc79bba2e26c63b77aa35b848f",
     "fetch_models.py": "4a26599e5b63fceef0f83d4e36b83956308373e67cc212425c3311b0d8147085",
-    "integrated_app.py": "eb5c3f6f6edb518b2a8d9888648bd89dfc1d54c592f494737fcecc5b32d864d2",
+    "integrated_app.py": "7c52674405cc07c2be7673f3909b81843cc3b096acc034398a04408f83d988fa",
     "motion_detection.py": "96a7f849b864d74773924ee73f5abec91373fe0abfd01d425d0d248d6326d55c",
     "ocsort_adapter.py": "ccb6a5ee87449a688378d66b89ec3510161c0065defffd1b90e2c060292dbed8",
     "person_detector.py": "23fd9aaa1e48c9a760a63c737f2bcbb580ec224f4c207116eeb9e81740b38d2c",

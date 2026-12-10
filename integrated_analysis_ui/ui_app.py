@@ -1,3 +1,4 @@
+# Maintainer: guanboLu
 """A calm, minimal desktop front end for the integrated analysis project."""
 from __future__ import annotations
 

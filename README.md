@@ -199,3 +199,5 @@ py -3.11 -m venv .venv
 官方 OC-SORT 與 DAN 授權隨程式保留，第三方來源見 `THIRD_PARTY_NOTICES.md`。此整合版只推論、不重訓、不讀取或複製共享資料集。後續若增加訓練，資料仍須直接使用 `Path(__file__).resolve().parent.parent / "emotion_dataset"` 的原切分及 `0=neutral、1=positive` 標籤；2 僅為影片推論缺資料代碼，不新增訓練類別。
 
 現有測試驗證程式規則與可執行性；尚未以人工標註量測整合後的影片辨識準確率。追蹤 ID 可能交換，肩寬選人可能選錯，表情不等同內在情緒，身體動作也不直接代表不耐煩。
+
+Maintainer: `guanboLu`
