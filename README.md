@@ -16,7 +16,7 @@
 
 桌面介面請啟動 [integrated_analysis_ui/run_ui.cmd](integrated_analysis_ui/run_ui.cmd)。可單部預覽、批次無預覽處理或回放複查。分析完成後會在同名影片資料夾輸出 CSV 及動機、壓力的 TXT 摘要。操作說明見 [桌面介面 README](integrated_analysis_ui/README.md)。
 
-先依下方「環境安裝」建立 `.venv`，執行 `fetch_models.py` 取得四個模型。已有環境與模型時，可雙擊 **`run_integrated.cmd`** 選擇影片。也可指定單支影片或資料夾（本層依檔名排序，不遞迴）：
+先依下方「環境安裝」建立 `.venv`，執行 `fetch_models.py` 取得六個模型。最新版桌面介面由 **`integrated_analysis_ui/run_ui.cmd`** 啟動，預設使用第三輪半監督玩具 YOLO（信心門檻 0.44）及第二輪半監督 DAN（seed 43、五幀指數加權平均）；單部與批次分析皆套用。詳細設定請見 [桌面介面 README](integrated_analysis_ui/README.md)。舊版核心分析入口 `run_integrated.cmd` 仍使用原模型預設值，可選擇影片或指定單支影片或資料夾（本層依檔名排序，不遞迴）：
 
 ```powershell
 .\run_integrated.cmd --input 'D:\影片\受試者.mp4'

@@ -6,8 +6,9 @@ is (left, top, width, height). No dataset, training or model download is used.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from math import ceil, floor, isfinite
+from collections import deque
+from dataclasses import dataclass, replace
+from math import ceil, floor, fsum, isfinite
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,37 @@ class EmotionResult:
     probability: float | None = None
     face_bbox: tuple[int, int, int, int] | None = None
     detail: str = ""
+
+
+class ExponentialEmotionAverage:
+    """Five consecutive DAN scores with the same weights as the 30 FPS exp07 experiment."""
+
+    WEIGHTS = tuple(0.3 ** age for age in range(4, -1, -1))
+
+    def __init__(self):
+        self._scores = deque(maxlen=len(self.WEIGHTS))
+        self.reset()
+
+    def reset(self):
+        self._scores.clear()
+        self._identity = None
+        self._last_frame = None
+
+    def update(self, result: EmotionResult, frame_index: int, identity) -> EmotionResult:
+        if result.label == 2 or result.probability is None:
+            self.reset()
+            return result
+        if (identity != self._identity or self._last_frame is None
+                or frame_index != self._last_frame + 1):
+            self.reset()
+        self._identity, self._last_frame = identity, frame_index
+        self._scores.append(result.probability)
+        if len(self._scores) < len(self.WEIGHTS):
+            return result
+        probability = fsum(p * w for p, w in zip(self._scores, self.WEIGHTS)) / fsum(self.WEIGHTS)
+        label = int(probability > 0.5)
+        return replace(result, label=label, probability=probability,
+                       detail='positive' if label else 'neutral')
 
 
 class DanEmotionPredictor:

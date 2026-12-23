@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime
+import json
 import math
 from pathlib import Path
 from queue import Empty, Queue
@@ -18,8 +19,47 @@ from video_archive import move_without_replacement, prepare_video
 
 ROOT = Path(__file__).resolve().parent
 CORE = ROOT.parent if (ROOT.parent / 'integrated_app.py').is_file() else ROOT.parent / 'integrated_analysis'
+EMOTION_MODEL_SETTINGS = ROOT / 'emotion_model.local.json'
+TOY_MODEL_SETTINGS = ROOT / 'toy_model.local.json'
+DEFAULT_EMOTION_MODEL = CORE / 'models' / 'dan_semi_round2_seed43.pth'
+DEFAULT_TOY_MODEL = CORE / 'models' / 'toy_semisupervised_round3.pt'
 MODES = ('preview', 'overlay', 'background')
 PROGRESS_KEYS = ('timestamp', 'duration', 'frame_index', 'processed_frames', 'total_frames')
+
+
+def read_model_override(settings, label):
+    try:
+        config = json.loads(settings.read_text(encoding='utf-8-sig'))
+    except FileNotFoundError:
+        return None
+    except (ValueError, OSError) as exc:
+        raise ValueError(f'無法讀取{label}模型設定「{settings.name}」：{exc}') from exc
+    weights = config.get('weights') if isinstance(config, dict) else None
+    if not isinstance(weights, str) or not weights.strip():
+        raise ValueError(f'{label}模型設定「{settings.name}」須提供 weights 檔案路徑。')
+    return (settings.parent / Path(weights.strip()).expanduser()).resolve(), config
+
+
+def configured_emotion_model(default=DEFAULT_EMOTION_MODEL, settings=EMOTION_MODEL_SETTINGS):
+    override = read_model_override(settings, '表情')
+    if override is None:
+        return default, True
+    weights, config = override
+    average = config.get('exponential_average', False)
+    if not isinstance(average, bool):
+        raise ValueError(f'表情模型設定「{settings.name}」的 exponential_average 須為布林值。')
+    return weights, average
+
+
+def configured_toy_model(default=DEFAULT_TOY_MODEL, settings=TOY_MODEL_SETTINGS):
+    override = read_model_override(settings, '玩具')
+    if override is None:
+        return default, 0.44
+    weights, config = override
+    confidence = config.get('confidence')
+    if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
+        raise ValueError(f'玩具模型設定「{settings.name}」的 confidence 須為 0 至 1 的數值。')
+    return weights, confidence
 
 
 class DiscardStream:
@@ -39,12 +79,15 @@ class Backend:
         self.index = 0
         self.mode = 'preview'
         self.args = None
+        self.emotion_average = None
         try:
             status('正在載入偵測模型…')
             sys.path.insert(0, str(CORE)) if str(CORE) not in sys.path else None
             import integrated_app as core
             self.core = core
             self.args = args = core.parse_args([])
+            args.emotion_model, exponential_average = configured_emotion_model()
+            args.toy_model, toy_confidence = configured_toy_model()
             for model in (args.toy_model, args.emotion_model, args.pose_model, args.detector_model):
                 if not model.is_file():
                     raise FileNotFoundError(f'找不到模型：{model}')
@@ -77,6 +120,9 @@ class Backend:
                 tracking_loss_seconds=args.seat_tracking_loss_seconds,
                 confidence=args.landmark_confidence)
             self.emotion = core.DanEmotionPredictor(args.emotion_model, device=args.device)
+            if exponential_average:
+                from emotion_inference import ExponentialEmotionAverage
+                self.emotion_average = ExponentialEmotionAverage()
             self.toy = core.YOLO(str(args.toy_model))
             self.toy.to(str(self.emotion.device))
             self.detector = core.PersonDetector(args.detector_model, args.detector_device,
@@ -84,7 +130,7 @@ class Backend:
             self.pipeline = core.TrackingPipeline(self.detector, args.pose_model, self.fps, pc)
             self.analyzer = core.AttentionAnalyzer(self.toy, self.pipeline, self.fps,
                 iou_threshold=args.toy_iou_threshold, parallel_inference=args.parallel_inference,
-                landmark_backend=args.landmark_backend)
+                landmark_backend=args.landmark_backend, toy_confidence=toy_confidence)
             self.engine = core.BehaviorEngine(core.build_motion_config(args), sc)
             self.reader = core.OrderedFrameReader(self.capture, prefetch=args.prefetch_frames,
                 max_size=(1920, 1080) if args.input_resolution == '1080p' else None)
@@ -106,6 +152,9 @@ class Backend:
         behavior = self.engine.update(analysis, frame.shape, toy_trigger=attention.playing,
             mediapipe_detected=analysis.pose is not None and analysis.state != 'uncertain')
         emotion = self.emotion.process(frame, attention)
+        if self.emotion_average is not None:
+            emotion = self.emotion_average.update(emotion, self.index,
+                (analysis.target_id, analysis.selection_generation))
         packet = dict(image=None, frame_index=self.index, processed_frames=self.index + 1,
             total_frames=self.total_frames, timestamp=timestamp / 1000, duration=self.duration,
             observation=(timestamp, analysis.target_id, analysis.selection_generation,
@@ -135,10 +184,14 @@ class Backend:
                 return '此 ID 目前沒有有效人物框，請重新選擇。', False
             self.analyzer.select_target(value)
             self.engine.reset()
+            if self.emotion_average is not None:
+                self.emotion_average.reset()
             return f'已選擇人物 ID {value}，等待下一個畫面。', True
         if command == 'reselect':
             self.analyzer.reset_selection()
             self.engine.reset()
+            if self.emotion_average is not None:
+                self.emotion_average.reset()
             return '已重新選人，固定量測基準仍保留。', True
         if command == 'cancel_seat':
             self.engine.clear_seat(timestamp)

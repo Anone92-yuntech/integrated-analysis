@@ -1,4 +1,4 @@
-"""Download the four pinned public Release models, or verify local copies.
+"""Download the six pinned public Release models, or verify local copies.
 
 Uses only Python's standard library and public URLs without authentication.
 Existing files are checked, never repaired or overwritten automatically. A new
@@ -19,6 +19,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parent
 RELEASE_BASE = "https://github.com/Anone92-yuntech/integrated-analysis/releases/download/v1.0.0"
+UPDATED_RELEASE_BASE = "https://github.com/Anone92-yuntech/integrated-analysis/releases/download/v1.1.0"
 CHUNK_SIZE = 1024 * 1024
 
 
@@ -27,6 +28,7 @@ class ModelAsset:
     relative_path: str
     size: int
     sha256: str
+    release_base: str = RELEASE_BASE
 
     def __post_init__(self) -> None:
         path = PurePosixPath(self.relative_path)
@@ -43,7 +45,7 @@ class ModelAsset:
     def url(self) -> str:
         # Release assets have flat names; every local destination is models/.
         filename = PurePosixPath(self.relative_path).name
-        return f"{RELEASE_BASE}/{urllib.parse.quote(filename, safe='')}"
+        return f"{self.release_base}/{urllib.parse.quote(filename, safe='')}"
 
 
 ASSETS = (
@@ -62,6 +64,16 @@ ASSETS = (
     ModelAsset(
         "models/pose_landmarker_lite.task", 5777746,
         "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+    ),
+    ModelAsset(
+        "models/toy_semisupervised_round3.pt", 40500268,
+        "a56eb49d815fca4a825d348677e46970c41cbe6cecf61cbe95b5c2a55f49140e",
+        UPDATED_RELEASE_BASE,
+    ),
+    ModelAsset(
+        "models/dan_semi_round2_seed43.pth", 79075545,
+        "a592d26d0b753f053156b94bc65e19143dd82bee8de6cfd93d708ae554f34424",
+        UPDATED_RELEASE_BASE,
     ),
 )
 
@@ -160,7 +172,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--verify-only", action="store_true",
-        help="check all four models without downloading or changing files",
+        help="check all six models without downloading or changing files",
     )
     arguments = parser.parse_args(argv)
     failed = False

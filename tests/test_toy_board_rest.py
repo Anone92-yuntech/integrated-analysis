@@ -24,6 +24,18 @@ class ToyBoardRestTests(unittest.TestCase):
     def update(self, time, boxes=(), posture=NEAR, target=1, trusted=True):
         return self.detector.update(time, boxes, posture, identity_key=(target, 1), trusted=trusted)
 
+    def test_toy_confidence_is_sent_to_inference(self):
+        frame = np.zeros((300, 300, 3), dtype=np.uint8)
+        for confidence, options in ((None, {'verbose': False}), (0.44, {'verbose': False, 'conf': 0.44})):
+            with self.subTest(confidence=confidence):
+                pipeline = Mock(config=PipelineConfig())
+                pipeline.process.return_value = FrameAnalysis([], None, None, 'waiting', 'waiting', {}, 0)
+                model = Mock(return_value=[])
+                with AttentionAnalyzer(model, pipeline, 30, parallel_inference=True,
+                                       toy_confidence=confidence) as analyzer:
+                    analyzer.process(frame, 0)
+                model.assert_called_once_with(frame, **options)
+
     def test_use_largest_current_basic_then_hold_most_recent_through_missing_frames(self):
         self.assertEqual(self.update(0).detail, 'toy_board_not_detected')
         self.assertEqual(self.update(250, [(8, 8, 8, 10)]).detail, 'toy_board_not_detected')

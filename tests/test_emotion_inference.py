@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from emotion_inference import DanEmotionPredictor
+from emotion_inference import DanEmotionPredictor, EmotionResult, ExponentialEmotionAverage
 
 
 def attention(*, state="locked", observed=True, face=True, target_id=7):
@@ -162,6 +162,38 @@ class EmotionTests(unittest.TestCase):
             predictor = DanEmotionPredictor(self.weights)
         self.assertEqual(predictor.device.type, "cpu")
         self.assertEqual(predictor.process(self.frame, attention()).label, 1)
+
+    def test_exponential_average_matches_five_frame_weights_and_fallback(self):
+        average = ExponentialEmotionAverage()
+        identity = (7, 1)
+        scores = [0.95, 0.95, 0.95, 0.95, 0.4]
+        for index, score in enumerate(scores):
+            raw = EmotionResult(int(score > 0.5), score, (1, 2, 10, 12))
+            result = average.update(raw, index, identity)
+            if index < 4:
+                self.assertIs(result, raw)
+        weights = np.array([0.0081, 0.027, 0.09, 0.3, 1.0])
+        self.assertAlmostEqual(result.probability, np.dot(scores, weights) / weights.sum())
+        self.assertEqual(result.label, 1)
+        self.assertEqual(result.face_bbox, raw.face_bbox)
+        average.reset()
+        for index in range(5):
+            result = average.update(EmotionResult(0, 0.5), index, identity)
+        self.assertEqual(result.probability, 0.5)
+        self.assertEqual(result.label, 0)
+
+    def test_exponential_average_restarts_on_missing_frame_gap_and_new_identity(self):
+        positive, neutral, missing = EmotionResult(1, 0.99), EmotionResult(0, 0.4), EmotionResult(2)
+        for event in ('missing', 'gap', 'identity'):
+            with self.subTest(event=event):
+                average = ExponentialEmotionAverage()
+                for index in range(4):
+                    average.update(positive, index, (7, 1))
+                if event == 'missing':
+                    self.assertIs(average.update(missing, 4, (7, 1)), missing)
+                frame = 4 if event == 'identity' else 5
+                identity = (7, 2) if event == 'identity' else (7, 1)
+                self.assertIs(average.update(neutral, frame, identity), neutral)
 
 
 if __name__ == "__main__":

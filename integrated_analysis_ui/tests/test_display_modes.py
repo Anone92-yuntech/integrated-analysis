@@ -9,9 +9,10 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from analysis_worker import CORE, Backend, SessionWorker
+from analysis_worker import CORE, Backend, SessionWorker, configured_emotion_model, configured_toy_model
 from status_model import BODY_FIELDS
 sys.path.insert(0, str(CORE))
+from emotion_inference import EmotionResult, ExponentialEmotionAverage
 
 
 def scene():
@@ -59,6 +60,7 @@ class MemoryBackend(Backend):
         self.engine.update.return_value = self.behavior
         self.emotion = Mock()
         self.emotion.process.return_value = self.expression
+        self.emotion_average = None
 
     def read(self):
         return ((True, self.frame, self.index * 100) if self.index < self.total_frames
@@ -74,6 +76,45 @@ class NoCopyFrame(np.ndarray):
 
 
 class DisplayModesTests(unittest.TestCase):
+    def test_local_emotion_weights_override_resolves_from_config_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            settings = Path(temporary) / 'emotion_model.local.json'
+            default = Path('default.pth')
+            self.assertEqual(configured_emotion_model(settings=settings),
+                             (CORE / 'models' / 'dan_semi_round2_seed43.pth', True))
+            self.assertEqual(configured_emotion_model(default, settings), (default, True))
+            settings.write_text('{"weights": "DAN experiment/round2.pth"}', encoding='utf-8')
+            self.assertEqual(configured_emotion_model(default, settings),
+                             ((settings.parent / 'DAN experiment' / 'round2.pth').resolve(), False))
+            settings.write_text('{"weights":"round2.pth","exponential_average":true}', encoding='utf-8')
+            self.assertEqual(configured_emotion_model(default, settings),
+                             ((settings.parent / 'round2.pth').resolve(), True))
+            settings.write_text('{"weights": ""}', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'weights'):
+                configured_emotion_model(default, settings)
+
+    def test_local_toy_model_config_resolves_weights_and_confidence_together(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            settings = Path(temporary) / 'toy_model.local.json'
+            default = Path('default.pt')
+            self.assertEqual(configured_toy_model(settings=settings),
+                             (CORE / 'models' / 'toy_semisupervised_round3.pt', 0.44))
+            self.assertEqual(configured_toy_model(default, settings), (default, 0.44))
+            settings.write_text('{"weights": "round3/weights/best.pt", "confidence": 0.44}', encoding='utf-8')
+            self.assertEqual(configured_toy_model(default, settings),
+                             ((settings.parent / 'round3/weights/best.pt').resolve(), 0.44))
+            settings.write_text('{"weights": "best.pt", "confidence": true}', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'confidence'):
+                configured_toy_model(default, settings)
+
+    def test_background_observation_uses_exponential_emotion_label(self):
+        backend = MemoryBackend(None, None)
+        backend.mode = 'background'
+        backend.emotion_average = ExponentialEmotionAverage()
+        backend.emotion.process.side_effect = [EmotionResult(1, 0.95)] * 4 + [EmotionResult(0, 0.4)]
+        packets = [backend.step() for _ in range(5)]
+        self.assertEqual(packets[-1]['observation'][4], 1)
+
     def run_worker(self, directory, mode, limit=None):
         backend = MemoryBackend(None, None)
         if mode == 'background':

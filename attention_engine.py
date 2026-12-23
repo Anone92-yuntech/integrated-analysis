@@ -80,19 +80,23 @@ class AttentionAnalyzer:
     def __init__(self, toy_model, tracking_pipeline, fps: float, *,
                  iou_threshold: float = 0.0, history_seconds: float = 0.5,
                  holistic_factory=None, parallel_inference: bool = False,
-                 landmark_backend: str | None = None, hand_face_factory=None):
+                 landmark_backend: str | None = None, hand_face_factory=None,
+                 toy_confidence: float | None = None):
         if not isfinite(fps) or fps <= 0:
             raise ValueError("fps must be finite and positive")
         if not isfinite(iou_threshold) or not 0 <= iou_threshold <= 1:
             raise ValueError("iou_threshold must lie between zero and one")
         if not isfinite(history_seconds) or history_seconds <= 0:
             raise ValueError("history_seconds must be finite and positive")
+        if toy_confidence is not None and not 0 <= toy_confidence <= 1:
+            raise ValueError("toy_confidence must lie between zero and one")
         if not isinstance(parallel_inference, bool):
             raise ValueError('parallel_inference must be bool')
         landmark_backend = landmark_backend or ('holistic' if holistic_factory is not None else 'shared_pose')
         if landmark_backend not in ('shared_pose', 'holistic'):
             raise ValueError('landmark_backend must be shared_pose or holistic')
         self.toy_model = toy_model
+        self.toy_confidence = toy_confidence
         self.tracking_pipeline = tracking_pipeline
         config = getattr(tracking_pipeline, 'config', None)
         self.toy_board_rest = None
@@ -139,7 +143,10 @@ class AttentionAnalyzer:
         height, width = frame.shape[:2]
         boxes, basic_boxes = [], []
         # Model input is the untouched frame, before any display annotations.
-        for result in self.toy_model(frame, verbose=False):
+        options = {'verbose': False}
+        if self.toy_confidence is not None:
+            options['conf'] = self.toy_confidence
+        for result in self.toy_model(frame, **options):
             if result.boxes is None:
                 continue
             basic_ids = set()

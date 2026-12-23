@@ -53,7 +53,7 @@
       "integrated_path": "attention_engine.py",
       "initial_integrated_sha256": "5f7c492f2bc5f22710f03e8ef8666cb5f26418623d5bb23871619c3343701f26",
       "adapted": true,
-      "integrated_sha256": "34645cfd1d8c15b9def270b367b5c7340a2fcadeaad5389350441ad103d58604"
+      "integrated_sha256": "438c9813327b5592ed811de4e2100a772b962b9f0b50634aa2a2d534eec1c9ce"
     },
     {
       "source_project": "attention",
@@ -160,10 +160,10 @@
     "note": "Three medispipe_final files differ from the historical snapshot. This task edited only integrated_analysis; source-project edits were preserved."
   },
   "implementation_sha256": {
-    "attention_engine.py": "34645cfd1d8c15b9def270b367b5c7340a2fcadeaad5389350441ad103d58604",
+    "attention_engine.py": "438c9813327b5592ed811de4e2100a772b962b9f0b50634aa2a2d534eec1c9ce",
     "behavior_engine.py": "f4e476ba7ed7ed03f2f1605f8df88d7fd241fa3714b7c7085b567dacd2809451",
-    "emotion_inference.py": "8b76613f181e6b779ad5cb786c69388d653a2ecc79bba2e26c63b77aa35b848f",
-    "fetch_models.py": "4a26599e5b63fceef0f83d4e36b83956308373e67cc212425c3311b0d8147085",
+    "emotion_inference.py": "4b888c98ff042f863df8c3a10fa5456027be4188aa36169ba4cd6a6ae598bc21",
+    "fetch_models.py": "3d7397784b886095b2dec0053dfc325be9c57a10f74e0c0d75f89075db02f958",
     "integrated_app.py": "7c52674405cc07c2be7673f3909b81843cc3b096acc034398a04408f83d988fa",
     "motion_detection.py": "96a7f849b864d74773924ee73f5abec91373fe0abfd01d425d0d248d6326d55c",
     "ocsort_adapter.py": "ccb6a5ee87449a688378d66b89ec3510161c0065defffd1b90e2c060292dbed8",
@@ -187,5 +187,23 @@
     "removed_node": "PoseLandmarkCpu",
     "hand_face_weights": "unchanged bundled MediaPipe assets",
     "pose_input": "current accepted Tasks normalized 33 landmarks, same selected-person crop"
+  },
+  "ui_deployment": {
+    "release": "v1.1.0",
+    "toy": {
+      "path": "models/toy_semisupervised_round3.pt",
+      "source": "YOLO_Toy_SemiSupervised round 3 best.pt",
+      "sha256": "a56eb49d815fca4a825d348677e46970c41cbe6cecf61cbe95b5c2a55f49140e",
+      "confidence": 0.44
+    },
+    "emotion": {
+      "path": "models/dan_semi_round2_seed43.pth",
+      "source": "Semi-supervised Facial Image Analysis round 2 semi_43.pth",
+      "sha256": "a592d26d0b753f053156b94bc65e19143dd82bee8de6cfd93d708ae554f34424",
+      "exponential_average": true,
+      "frames": 5,
+      "decay": 0.3,
+      "positive_probability_threshold": 0.5
+    }
   }
 }

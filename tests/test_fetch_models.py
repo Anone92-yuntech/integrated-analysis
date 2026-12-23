@@ -42,14 +42,18 @@ class FetchModelsTests(unittest.TestCase):
     def assert_no_parts(self):
         self.assertEqual(list(self.root.rglob("*.part")), [])
 
-    def test_manifest_has_exact_four_project_relative_model_destinations(self):
+    def test_manifest_has_exact_six_project_relative_model_destinations(self):
         self.assertEqual({asset.relative_path for asset in fetch_models.ASSETS}, {
             "models/best.pt", "models/best_transfer_model.pth",
             "models/yolox_nano.onnx", "models/pose_landmarker_lite.task",
+            "models/toy_semisupervised_round3.pt", "models/dan_semi_round2_seed43.pth",
         })
         for asset in fetch_models.ASSETS:
+            tag = ("v1.1.0" if asset.relative_path in {
+                "models/toy_semisupervised_round3.pt", "models/dan_semi_round2_seed43.pth",
+            } else "v1.0.0")
             self.assertEqual(asset.url,
-                "https://github.com/Anone92-yuntech/integrated-analysis/releases/download/v1.0.0/"
+                f"https://github.com/Anone92-yuntech/integrated-analysis/releases/download/{tag}/"
                 + Path(asset.relative_path).name)
 
     def test_manifest_validation_rejects_paths_outside_flat_models_directory(self):
@@ -231,12 +235,12 @@ class FetchModelsTests(unittest.TestCase):
         self.assertTrue(all(call.kwargs["verify_only"] for call in ensure.call_args_list))
 
     def test_cli_continues_after_failure_and_returns_nonzero(self):
-        with patch.object(fetch_models, "ensure_model", side_effect=[
-            FileNotFoundError("missing"), "verified", "verified", "verified",
-        ]) as ensure, redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+        results = [FileNotFoundError("missing")] + ["verified"] * (len(fetch_models.ASSETS) - 1)
+        with patch.object(fetch_models, "ensure_model", side_effect=results) as ensure, \
+                redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(fetch_models.main(["--verify-only"]), 1)
-        self.assertEqual(ensure.call_count, 4)
-        self.assertEqual(output.getvalue().count("verified:"), 3)
+        self.assertEqual(ensure.call_count, len(fetch_models.ASSETS))
+        self.assertEqual(output.getvalue().count("verified:"), len(fetch_models.ASSETS) - 1)
         self.assertIn("missing", errors.getvalue())
 
 

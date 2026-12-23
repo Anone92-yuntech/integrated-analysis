@@ -2,6 +2,12 @@
 
 這套桌面介面共用核心程式的模型、虛擬環境及 `settings.json`。GitHub 版的核心位於上一層，本機若保留兩個相鄰的專案資料夾，也可從 `../integrated_analysis` 啟動核心。請先依核心 README 建立 `.venv` 並下載模型。
 
+最新版預設使用 `models/dan_semi_round2_seed43.pth`（第二輪半監督 DAN，seed 43）並開啟指數加權平均。本機可用 `emotion_model.local.json` 的 `weights` 及 `exponential_average` 指定其他權重與是否啟用加權；相對路徑從本介面資料夾解析，單部與批次都會使用該設定。無本機設定檔即可使用發布版本預設值。
+
+`exponential_average` 設為 `true` 時，採用 30 FPS 指數加權實驗的五幀規則。由最舊至當前幀依 `0.3` 的 4 至 0 次方加權正向機率，再除以權重總和。機率嚴格大於 0.5 判為正向。每部影片依其來源影格順序處理，未滿五個連續有效影格使用當幀 DAN；缺臉、影格中斷或換人會清除歷史。三種處理模式的即時表情與 CSV 五秒統計皆採用同一個結果。
+
+最新版預設使用 `models/toy_semisupervised_round3.pt`（第三輪半監督玩具 YOLO），信心門檻為 `0.44`，保留四個類別 `toy`、`basic`、`toy3D`、`basic3D`。本機可用 `toy_model.local.json` 的 `weights` 和 `confidence` 指定其他權重與偵測信心門檻。相對路徑從本介面資料夾解析，設定適用於單部與批次的玩具偵測。上述新模型可由核心的 `fetch_models.py` 下載至 `models/`。
+
 ## 啟動
 
 雙擊 `run_ui.cmd`，選擇影片並確認畫面上的預計路徑，再按「開始偵測」。開始後會在原資料夾建立同名子資料夾並移入原影片。例如 `待分析\個案01.mp4` 完成後會在 `待分析\個案01\` 內留下 `個案01.mp4` 與 `個案01.csv`。已在同名資料夾內的影片直接從原位置分析。

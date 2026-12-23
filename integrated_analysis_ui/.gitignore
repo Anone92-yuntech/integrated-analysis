@@ -1,5 +1,7 @@
 __pycache__/
 results/
 admin_settings.json
+emotion_model.local.json
+toy_model.local.json
 verification/
 *.log
